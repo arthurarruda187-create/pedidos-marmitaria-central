@@ -267,16 +267,13 @@ async function onboardingAiq(cfg: Cfg, forcar = false) {
   const tl = await rl.text();
   try { const j = JSON.parse(tl); const lista = Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : j?.data ? [j.data] : []; if (lista[0]?.id) lojaId = String(lista[0].id); } catch { /* segue */ }
   if (!lojaId) { await log("aiqfome", "onboarding", false, `Não achei o ID da loja: GET /api/v2/store → ${rl.status} ${tl.slice(0, 250)}`); return; }
-  const corpo = { orderingAppMerchantId: lojaId, getMerchantURL: { baseURL: `${Deno.env.get("SUPABASE_URL")}/functions/v1/integracoes/aiqfome` } };
-  let r: Response | null = null, t = "";
-  for (const caminho of ["/api/od/v1/merchantOnboarding/marmitaria-central", "/api/od/merchantOnboarding/marmitaria-central", "/v1/merchantOnboarding/marmitaria-central"]) {
-    r = await fetch(AIQ + caminho, { method: "PUT", headers: h, body: JSON.stringify(corpo) });
-    t = `${caminho}: ${await r.text()}`;
-    if (r.status !== 404) break;
-  }
+  const corpo = { merchantId: "marmitaria-central", orderingAppMerchantId: Number(lojaId),
+    getMerchantURL: { baseURL: `${Deno.env.get("SUPABASE_URL")}/functions/v1/integracoes/aiqfome` } };
+  const r = await fetch(`${AIQ}/api/od/v1/merchantOnboarding?merchantId=marmitaria-central`, { method: "PUT", headers: h, body: JSON.stringify(corpo) });
+  const t = await r.text();
   await db.from("integracoes").update({ merchant_id: lojaId }).eq("plataforma", "aiqfome");
   cfg.merchant_id = lojaId;
-  await log("aiqfome", "onboarding", !!r?.ok, `loja ${lojaId} → ${r?.status} ${t.slice(0, 300)}`);
+  await log("aiqfome", "onboarding", r.ok, `loja ${lojaId} → ${r.status} ${t.slice(0, 300)}`);
 }
 
 async function sincronizar(cfg: Cfg) {
