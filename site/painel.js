@@ -2585,7 +2585,7 @@ async function telaApps() {
       const st = crypto.randomUUID();
       try { localStorage.setItem("aiqfomeState", st); } catch {}
       const q = new URLSearchParams({ client_id: c.client_id, response_type: "code", redirect_uri: "https://marmitariacentral.com.br/aiqfome.html",
-        scope: "aqf:store:read aqf:order:read aqf:order:write", state: st, choose_tenants: "true" });
+        scope: "aqf:order:read aqf:order:create aqf:store:read aqf:store:create aqf:menu:read aqf:menu:create", state: st, choose_tenants: "true" });
       location.href = "https://id.magalu.com/login?" + q.toString();
     };
     box.querySelector("[data-testar-app]").onclick = async (e) => {
