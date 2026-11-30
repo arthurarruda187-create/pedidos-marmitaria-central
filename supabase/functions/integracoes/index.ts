@@ -1,4 +1,5 @@
-// Função "integracoes": liga os apps de delivery (iFood, 99Food, Keeta) ao painel.
+// Função "integracoes": liga os apps de delivery (iFood, 99Food, Keeta, aiqfome) ao painel.
+//  - aiqfome_autorizar (painel, só o dono): troca o código do login ID Magalu pelo token da loja
 //  - sincronizar  (agendador, a cada 30 s): busca eventos novos, cria/atualiza pedidos e confirma o recebimento
 //  - status       (gatilho do banco): mudança de status no painel → avisa o app
 //  - verificar_codigo (link do entregador): confere o código de entrega no app e finaliza
@@ -22,9 +23,11 @@ function chaveServico(): string {
 }
 const db = createClient(Deno.env.get("SUPABASE_URL")!, chaveServico(), { auth: { persistSession: false } });
 const IFOOD_URL = (Deno.env.get("IFOOD_API_URL") ?? "https://merchant-api.ifood.com.br").replace(/\/$/, "");
+const MAGALU_TOKEN = "https://id.magalu.com/oauth/token";
+const AIQ_REDIRECT = Deno.env.get("AIQFOME_REDIRECT") ?? "https://marmitariacentral.com.br/aiqfome.html";
 
 type Cfg = { plataforma: string; ativo: boolean; client_id: string; client_secret: string; merchant_id: string | null; base_url: string | null;
-  confirmar_auto: boolean; token: string | null; token_expira: string | null };
+  confirmar_auto: boolean; token: string | null; token_expira: string | null; refresh_token?: string | null };
 type Evento = { id: string; codigo: string; pedidoId: string; bruto: unknown };
 
 class ErroApp extends Error { constructor(msg: string, public status = 0) { super(msg); } }
@@ -48,7 +51,7 @@ async function chamar(cfg: Cfg, metodo: string, caminho: string, corpo?: unknown
   const texto = corpo === undefined ? "" : JSON.stringify(corpo);
   const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: "application/json", ...extra };
   if (corpo !== undefined) headers["Content-Type"] = "application/json";
-  if (od) headers["X-App-Signature"] = await hmacHex(cfg.client_secret, texto);
+  if (od && cfg.plataforma !== "aiqfome") headers["X-App-Signature"] = await hmacHex(cfg.client_secret, texto);
   if (!od && cfg.merchant_id && caminho.includes("events:polling")) headers["x-polling-merchants"] = cfg.merchant_id;
   const r = await fetch(base + caminho, { method: metodo, headers, body: corpo === undefined ? undefined : texto });
   if (r.status === 401) { await db.from("integracoes").update({ token: null, token_expira: null }).eq("plataforma", cfg.plataforma); cfg.token = null; }
@@ -62,6 +65,7 @@ async function obterToken(cfg: Cfg): Promise<string> {
   if (cfg.token && cfg.token_expira && new Date(cfg.token_expira).getTime() > Date.now() + 60000) return cfg.token;
   if (!cfg.client_id || !cfg.client_secret) throw new ErroApp("Chaves do app (client id / secret) não configuradas.");
   let r: Response;
+  if (cfg.plataforma === "aiqfome") return tokenMagalu(cfg, { grant_type: "refresh_token", refresh_token: cfg.refresh_token ?? "" });
   if (cfg.plataforma === "ifood") {
     r = await fetch(`${IFOOD_URL}/authentication/v1.0/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grantType: "client_credentials", clientId: cfg.client_id, clientSecret: cfg.client_secret }) });
@@ -78,6 +82,22 @@ async function obterToken(cfg: Cfg): Promise<string> {
   cfg.token = token; cfg.token_expira = exp;
   await db.from("integracoes").update({ token, token_expira: exp }).eq("plataforma", cfg.plataforma);
   return token;
+}
+
+// aiqfome: login pelo ID Magalu (código de autorização no começo, depois refresh token)
+async function tokenMagalu(cfg: Cfg, campos: Record<string, string>): Promise<string> {
+  if (campos.grant_type === "refresh_token" && !campos.refresh_token) throw new ErroApp("Loja ainda não autorizada no aiqfome. No painel, clique em \"Autorizar loja no aiqfome\".");
+  const r = await fetch(MAGALU_TOKEN, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({ client_id: cfg.client_id, client_secret: cfg.client_secret, redirect_uri: AIQ_REDIRECT, ...campos }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || !j.access_token) {
+    if (campos.grant_type === "refresh_token") await db.from("integracoes").update({ refresh_token: null, token: null, token_expira: null }).eq("plataforma", "aiqfome");
+    throw new ErroApp(`ID Magalu recusou o login (${r.status} ${j.error_description ?? j.error ?? ""}). Autorize a loja de novo no painel.`, r.status);
+  }
+  const exp = new Date(Date.now() + (Number(j.expires_in) || 7200) * 1000).toISOString();
+  cfg.token = j.access_token; cfg.token_expira = exp; cfg.refresh_token = j.refresh_token ?? cfg.refresh_token;
+  await db.from("integracoes").update({ token: cfg.token, token_expira: exp, refresh_token: cfg.refresh_token }).eq("plataforma", "aiqfome");
+  return cfg.token!;
 }
 
 // ---------------------------------------------------------------- conversão do pedido do app → pedido do painel
@@ -245,6 +265,7 @@ async function enviarStatus(cfg: Cfg, p: any, status: string) {
   } else if (status === "pronto") {
     if (p.tipo === "entrega" && !p.entrega_pelo_app) return; // entrega própria: o próximo passo é "saiu"
     if (ifood) await chamar(cfg, "POST", `/order/v1.0/orders/${id}/readyToPickup`);
+    else if (cfg.plataforma === "aiqfome") await chamar(cfg, "POST", `/v1/orders/${id}/ready-for-pickup`, {});
     else await chamar(cfg, "POST", `/v1/orders/${id}/readyForPickup`);
   } else if (status === "saiu") {
     if (p.entrega_pelo_app) return; // quem leva é o app
@@ -257,6 +278,10 @@ async function enviarStatus(cfg: Cfg, p: any, status: string) {
       try { const { dados } = await chamar(cfg, "GET", `/order/v1.0/orders/${id}/cancellationReasons`); if (Array.isArray(dados) && dados[0]?.cancelCodeId) codigo = dados[0].cancelCodeId; } catch { /* usa o padrão */ }
       await chamar(cfg, "POST", `/order/v1.0/orders/${id}/requestCancellation`, { reason: motivo, cancellationCode: codigo });
     } else await chamar(cfg, "POST", `/v1/orders/${id}/requestCancellation`, { reason: motivo, code: "SYSTEMIC_ISSUES", mode: "AUTO" });
+  } else if (status === "entregue" && cfg.plataforma === "aiqfome") {
+    if (p.tipo !== "entrega" || p.entrega_pelo_app) return; // retirada / entrega do app: o aiqfome conclui
+    if (!["saiu"].includes(p.api_sincronizado ?? "")) await ignorar4xx(() => chamar(cfg, "POST", `/v1/orders/${id}/dispatch`, {}));
+    await chamar(cfg, "POST", `/v1/orders/${id}/delivered`, {});
   } else return; // entregue: o app conclui sozinho (ou pelo código de entrega)
   await db.from("pedidos").update({ api_sincronizado: status }).eq("id", p.id);
 }
@@ -316,7 +341,7 @@ Deno.serve(async (req) => {
   try {
     if (b.acao === "sincronizar") {
       if (!(await segredoOk(b.segredo))) return json({ erro: "não autorizado" }, 401);
-      const { data: cfgs } = await db.from("integracoes").select("*").eq("ativo", true).neq("plataforma", "aiqfome");
+      const { data: cfgs } = await db.from("integracoes").select("*").eq("ativo", true);
       const resumo: Record<string, unknown> = {};
       for (const cfg of (cfgs ?? []) as Cfg[]) {
         try {
@@ -358,6 +383,19 @@ Deno.serve(async (req) => {
       return json({ ok: true });
     }
 
+    if (b.acao === "aiqfome_autorizar") {
+      if (!(await ehAdmin(req))) return json({ erro: "não autorizado" }, 401);
+      const cfg = await config("aiqfome");
+      if (!cfg?.client_id || !cfg.client_secret) return json({ ok: false, erro: "Salve o Client ID e o Client Secret do aiqfome antes de autorizar." }, 400);
+      const code = String(b.code ?? "").trim();
+      if (!code) return json({ ok: false, erro: "Código de autorização ausente." }, 400);
+      try { await tokenMagalu(cfg, { grant_type: "authorization_code", code }); }
+      catch (e) { await log("aiqfome", "autorizar loja", false, (e as Error).message); return json({ ok: false, erro: (e as Error).message }, 400); }
+      await db.from("integracoes").update({ ativo: true, ultimo_erro: null, atualizado_em: new Date().toISOString() }).eq("plataforma", "aiqfome");
+      await log("aiqfome", "autorizar loja", true, "Loja autorizada pelo ID Magalu");
+      return json({ ok: true });
+    }
+
     if (b.acao === "testar") {
       if (!(await ehAdmin(req))) return json({ erro: "não autorizado" }, 401);
       const cfg = await config(String(b.plataforma));
@@ -365,6 +403,7 @@ Deno.serve(async (req) => {
       cfg.token = null; cfg.token_expira = null;
       await obterToken(cfg);
       let info = "Login no app OK.";
+      if (cfg.plataforma === "aiqfome") { const { status } = await chamar(cfg, "GET", "/v1/events:polling"); info += ` Busca de pedidos respondeu ${status}.`; }
       if (cfg.plataforma === "ifood" && cfg.merchant_id) {
         const { dados } = await chamar(cfg, "GET", `/merchant/v1.0/merchants/${cfg.merchant_id}/status`);
         const st = Array.isArray(dados) ? dados.map((x: any) => `${x.operation ?? ""}: ${x.state ?? x.available ?? ""}`).join(", ") : "";
