@@ -2564,19 +2564,26 @@ async function telaApps() {
     box.querySelector("[data-salvar-app]").onclick = async () => {
       const d = ler();
       if (d.ativo && !(d.client_id && (d.client_secret || porApp[pl]?.client_secret))) { msg.textContent = "Para ligar, preencha o Client ID e o Client Secret."; return; }
-      if (d.ativo && pl === "aiqfome" && !porApp[pl]?.ativo) { msg.textContent = "Salve as chaves com a integração desligada e clique em \"Autorizar loja no aiqfome\" — ela liga sozinha."; return; }
+      if (d.ativo && pl === "aiqfome" && !porApp[pl]?.ativo) d.ativo = false; // liga sozinha depois de autorizar
       if (d.ativo && INFO_APPS[pl].od && !d.base_url) { msg.textContent = "Preencha o endereço da API do app."; return; }
       const { error } = await sb.from("integracoes").update({ ...d, token: null, token_expira: null, atualizado_em: new Date().toISOString() }).eq("plataforma", pl);
       if (error) { msg.textContent = error.message; return; }
       msg.textContent = ""; aviso(`${INFO_APPS[pl].nome} salvo${d.ativo ? " e ligado" : ""}`, "ok"); telaApps();
     };
     const aut = box.querySelector("[data-autorizar-aiq]");
-    if (aut) aut.onclick = () => {
-      const c = porApp.aiqfome || {};
-      if (!c.client_id || !c.client_secret) { msg.textContent = "Cole o Client ID e o Client Secret e clique em Salvar antes de autorizar."; return; }
+    if (aut) aut.onclick = async () => {
+      const d = ler(), c = { ...(porApp.aiqfome || {}) };
+      if (location.hostname !== "marmitariacentral.com.br" || location.protocol !== "https:") { msg.textContent = "Abra o painel pelo endereço seguro https://marmitariacentral.com.br/painel.html (com cadeado) para autorizar."; return; }
+      if (!d.client_id || !(d.client_secret || c.client_secret)) { msg.textContent = "Cole o Client ID e o Client Secret antes de autorizar."; return; }
+      // salva as chaves digitadas antes de ir para o login do aiqfome
+      const novo = { client_id: d.client_id, confirmar_auto: d.confirmar_auto, ...(d.client_secret ? { client_secret: d.client_secret } : {}) };
+      if (d.client_id !== c.client_id || d.client_secret) {
+        const { error } = await sb.from("integracoes").update({ ...novo, token: null, token_expira: null, atualizado_em: new Date().toISOString() }).eq("plataforma", "aiqfome");
+        if (error) { msg.textContent = error.message; return; }
+        c.client_id = d.client_id;
+      }
       const st = crypto.randomUUID();
       try { localStorage.setItem("aiqfomeState", st); } catch {}
-      if (location.hostname !== "marmitariacentral.com.br") { msg.textContent = "Abra o painel pelo endereço https://marmitariacentral.com.br/painel.html para autorizar."; return; }
       const q = new URLSearchParams({ client_id: c.client_id, response_type: "code", redirect_uri: "https://marmitariacentral.com.br/aiqfome.html",
         scope: "aqf:store:read aqf:order:read aqf:order:write", state: st, choose_tenants: "true" });
       location.href = "https://id.magalu.com/login?" + q.toString();
