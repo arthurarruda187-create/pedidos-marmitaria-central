@@ -240,8 +240,23 @@ async function processar(cfg: Cfg, e: Evento) {
   if (PEDIU_CODIGO.has(c)) { await db.from("pedidos").update({ precisa_codigo_app: true }).eq("id", p.id); return; }
 }
 
+// aiqfome: quando a busca de pedidos é recusada, registra o que a API de lojas responde (ajuda a achar a causa)
+async function diagnosticoAiq(cfg: Cfg) {
+  const { data: ult } = await db.from("integracao_log").select("em").eq("plataforma", "aiqfome").eq("acao", "diagnóstico").order("id", { ascending: false }).limit(1).maybeSingle();
+  if (ult && Date.now() - new Date(ult.em).getTime() < 10 * 60000) return;
+  const token = await obterToken(cfg);
+  const partes: string[] = [];
+  for (const u of ["https://plataforma.aiqfome.com/api/v2/store", "https://plataforma.aiqfome.com/api/od/v1/merchant", "https://plataforma.aiqfome.com/api/v1/store"]) {
+    try { const r = await fetch(u, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }); partes.push(`${u.replace("https://plataforma.aiqfome.com", "")} → ${r.status} ${(await r.text()).slice(0, 220)}`); }
+    catch (e) { partes.push(`${u} → ${(e as Error).message}`); }
+  }
+  await log("aiqfome", "diagnóstico", false, partes.join(" | "));
+}
+
 async function sincronizar(cfg: Cfg) {
-  const evs = await buscarEventos(cfg);
+  let evs: Evento[];
+  try { evs = await buscarEventos(cfg); }
+  catch (e) { if (cfg.plataforma === "aiqfome" && e instanceof ErroApp && e.status === 403) await diagnosticoAiq(cfg).catch(() => {}); throw e; }
   const feitos: Evento[] = [];
   for (const e of evs) {
     try { await processar(cfg, e); feitos.push(e); }
