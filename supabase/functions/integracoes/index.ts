@@ -253,10 +253,42 @@ async function diagnosticoAiq(cfg: Cfg) {
   await log("aiqfome", "diagnóstico", false, partes.join(" | "));
 }
 
+// aiqfome: cadastra o nosso sistema como "Software Service" da loja (onboarding do Open Delivery)
+const AIQ = "https://plataforma.aiqfome.com";
+async function onboardingAiq(cfg: Cfg, forcar = false) {
+  if (!forcar) {
+    const { data: ult } = await db.from("integracao_log").select("em").eq("plataforma", "aiqfome").eq("acao", "onboarding").order("id", { ascending: false }).limit(1).maybeSingle();
+    if (ult && Date.now() - new Date(ult.em).getTime() < 10 * 60000) return;
+  }
+  const token = await obterToken(cfg);
+  const h = { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": "application/json" };
+  let lojaId = cfg.merchant_id;
+  const rl = await fetch(`${AIQ}/api/v2/store`, { headers: h });
+  const tl = await rl.text();
+  try { const j = JSON.parse(tl); const lista = Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : j?.data ? [j.data] : []; if (lista[0]?.id) lojaId = String(lista[0].id); } catch { /* segue */ }
+  if (!lojaId) { await log("aiqfome", "onboarding", false, `Não achei o ID da loja: GET /api/v2/store → ${rl.status} ${tl.slice(0, 250)}`); return; }
+  const corpo = { orderingAppMerchantId: lojaId, getMerchantURL: { baseURL: `${Deno.env.get("SUPABASE_URL")}/functions/v1/integracoes/aiqfome` } };
+  let r: Response | null = null, t = "";
+  for (const caminho of ["/api/od/v1/merchantOnboarding/marmitaria-central", "/api/od/merchantOnboarding/marmitaria-central", "/v1/merchantOnboarding/marmitaria-central"]) {
+    r = await fetch(AIQ + caminho, { method: "PUT", headers: h, body: JSON.stringify(corpo) });
+    t = `${caminho}: ${await r.text()}`;
+    if (r.status !== 404) break;
+  }
+  await db.from("integracoes").update({ merchant_id: lojaId }).eq("plataforma", "aiqfome");
+  cfg.merchant_id = lojaId;
+  await log("aiqfome", "onboarding", !!r?.ok, `loja ${lojaId} → ${r?.status} ${t.slice(0, 300)}`);
+}
+
 async function sincronizar(cfg: Cfg) {
   let evs: Evento[];
   try { evs = await buscarEventos(cfg); }
-  catch (e) { if (cfg.plataforma === "aiqfome" && e instanceof ErroApp && e.status === 403) await diagnosticoAiq(cfg).catch(() => {}); throw e; }
+  catch (e) {
+    if (cfg.plataforma === "aiqfome" && e instanceof ErroApp && e.status === 403) {
+      if (/onboarding/i.test(e.message)) await onboardingAiq(cfg).catch((x) => log("aiqfome", "onboarding", false, (x as Error).message));
+      else await diagnosticoAiq(cfg).catch(() => {});
+    }
+    throw e;
+  }
   const feitos: Evento[] = [];
   for (const e of evs) {
     try { await processar(cfg, e); feitos.push(e); }
@@ -333,6 +365,10 @@ async function ehAdmin(req: Request) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: CORS });
+  if (req.method === "GET" && /\/aiqfome\/v1\/merchant/.test(new URL(req.url).pathname)) {
+    const { data: l } = await db.from("loja").select("nome,descricao,whatsapp,endereco").eq("id", 1).maybeSingle();
+    return json({ id: "marmitaria-central", name: l?.nome ?? "Marmitaria Central", description: l?.descricao ?? "", phone: l?.whatsapp ?? "", address: l?.endereco ?? "", status: "AVAILABLE" });
+  }
   if (req.method !== "POST") return json({ erro: "Método não permitido" }, 405);
   const url = new URL(req.url);
   const bruto = await req.text();
@@ -408,6 +444,7 @@ Deno.serve(async (req) => {
       catch (e) { await log("aiqfome", "autorizar loja", false, (e as Error).message); return json({ ok: false, erro: (e as Error).message }, 400); }
       await db.from("integracoes").update({ ativo: true, ultimo_erro: null, atualizado_em: new Date().toISOString() }).eq("plataforma", "aiqfome");
       await log("aiqfome", "autorizar loja", true, "Loja autorizada pelo ID Magalu");
+      await onboardingAiq(cfg, true).catch((x) => log("aiqfome", "onboarding", false, (x as Error).message));
       return json({ ok: true });
     }
 
