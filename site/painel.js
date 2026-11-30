@@ -2518,6 +2518,10 @@ const INFO_APPS = {
       <li>Cole aqui o <b>Client ID</b> e o <b>Client Secret</b>. Antes da aprovação, use as chaves do app de teste e a loja de teste.</li>
       <li>Peça a <b>homologação</b>. Depois de aprovado, autorize a sua loja no Portal do Parceiro e cole o <b>ID da loja (merchant id)</b>.</li></ol>` },
   "99food": { nome: "99Food", cor: "#ffb800", od: true, ajuda: `<p style="margin:.3rem 0">A 99Food usa o padrão <b>Open Delivery</b>. Peça o cadastro como software parceiro no Portal do Parceiro / suporte da 99Food. Eles passam o <b>endereço da API</b>, o <b>Client ID</b> e o <b>Client Secret</b>. Cadastre lá o endereço de aviso (webhook) abaixo.</p>` },
+  aiqfome: { nome: "aiqfome", cor: "#7b1fa2", semLoja: true, ajuda: `<ol style="margin:.3rem 0 .4rem;padding-left:1.2rem">
+      <li>No <a href="https://developer.aiqfome.com" target="_blank" rel="noopener">portal de desenvolvedor do aiqfome</a>, em <b>Meus aplicativos</b>, abra o app e copie o <b>Client ID</b> e o <b>Client Secret</b> para cá. Clique em <b>Salvar</b>.</li>
+      <li>Clique em <b>Autorizar loja no aiqfome</b> e entre com o <b>e-mail do dono da loja no aiqfome</b>. Volta sozinho para cá já conectado.</li>
+      <li>Enquanto o app não for aprovado (homologação), só a loja de teste funciona.</li></ol>` },
   keeta: { nome: "Keeta", cor: "#ffd000", od: true, ajuda: `<p style="margin:.3rem 0">A Keeta usa o padrão <b>Open Delivery</b>. Cadastre o sistema como <b>Software Service</b> no portal de desenvolvedor da Keeta (api-docs.mykeeta.com) para receber o <b>Client ID</b> e o <b>Client Secret</b>. Autorize a sua loja e cadastre o endereço de aviso (webhook) abaixo.</p>` },
 };
 async function telaApps() {
@@ -2536,7 +2540,7 @@ async function telaApps() {
       <div class="grade2">
         <div><label class="rot">Client ID</label><input class="campo" data-k="client_id" value="${esc(c.client_id || "")}" autocomplete="off"></div>
         <div><label class="rot">Client Secret</label><input class="campo" data-k="client_secret" type="password" autocomplete="new-password" placeholder="${c.client_secret ? "•••••• salvo (digite para trocar)" : ""}"></div>
-        <div><label class="rot">ID da loja no ${i.nome} <span class="muted">(merchant id)</span></label><input class="campo" data-k="merchant_id" value="${esc(c.merchant_id || "")}"></div>
+        ${i.semLoja ? "" : `<div><label class="rot">ID da loja no ${i.nome} <span class="muted">(merchant id)</span></label><input class="campo" data-k="merchant_id" value="${esc(c.merchant_id || "")}"></div>`}
         ${i.od ? `<div><label class="rot">Endereço da API (Open Delivery)</label><input class="campo" data-k="base_url" value="${esc(c.base_url || "")}" placeholder="https://…"></div>` : "<div></div>"}
       </div>
       ${i.od ? `<label class="rot">Endereço de aviso (webhook) para cadastrar no ${i.nome}</label><div style="display:flex;gap:.4rem"><input class="campo" readonly value="${esc(webhook(pl))}"><button class="btn sec peq" data-copiar-wh="${pl}">Copiar</button></div>` : ""}
@@ -2544,13 +2548,12 @@ async function telaApps() {
         <label class="check"><input type="checkbox" data-k="confirmar_auto" ${c.confirmar_auto !== false ? "checked" : ""}>Aceitar pedidos automaticamente</label>
         <label class="check"><input type="checkbox" data-k="ativo" ${c.ativo ? "checked" : ""}><b>Integração ligada</b></label></div>
       <p class="muted" style="font-size:.85rem;margin:.4rem 0">Última busca: ${quando(c.ultimo_sync)}${c.ultimo_erro ? ` · <span style="color:var(--perigo)">Erro ${quando(c.ultimo_erro_em)}: ${esc(c.ultimo_erro)}</span>` : ""}</p>
-      <div style="display:flex;gap:.5rem;flex-wrap:wrap"><button class="btn" data-salvar-app>Salvar</button><button class="btn sec" data-testar-app>🔌 Testar conexão</button></div>
+      <div style="display:flex;gap:.5rem;flex-wrap:wrap"><button class="btn" data-salvar-app>Salvar</button>${pl === "aiqfome" ? `<button class="btn sec" data-autorizar-aiq>🔑 Autorizar loja no aiqfome</button>` : ""}<button class="btn sec" data-testar-app>🔌 Testar conexão</button></div>
       <div class="erro" data-msg></div></div>`; };
   C().innerHTML = `<div class="topo-pag">${botaoMenu()}<h1>Apps de delivery</h1></div>
     <div class="caixa"><p style="margin:0">Com a integração ligada, os pedidos do app <b>entram sozinhos</b> na tela de Pedidos (a cada 30 s), são impressos como os outros e cada botão do painel (aceitar, pronto, saiu, cancelar) avisa o app. Nos pedidos com <b>entrega própria</b>, o entregador finaliza no link dele <b>com o código do cliente</b>, conferido no próprio iFood.</p>
       <p class="muted" style="margin:.5rem 0 0;font-size:.88rem">As chaves ficam guardadas no seu banco e só o dono da loja vê. Cancelamentos feitos no app também aparecem aqui.</p></div>
-    ${["ifood", "99food", "keeta"].map(cartao).join("")}
-    <div class="caixa"><h2>aiqfome</h2><p class="muted" style="margin:0">O aiqfome só libera a API para sistemas parceiros dele. Quando você tiver o contato da parceria, me avise que eu ligo aqui do mesmo jeito. Por enquanto, lance os pedidos do aiqfome pelo <b>Lançar pedido</b> (botão do app).</p></div>
+    ${["ifood", "aiqfome", "99food", "keeta"].map(cartao).join("")}
     <div class="caixa"><h2>Registro <button class="btn sec peq" id="appsAtualizar">↻ Atualizar</button></h2>
       ${(logs || []).length ? `<div class="rolagem"><table class="t"><tr><th>Quando</th><th>App</th><th>O quê</th><th>Detalhe</th></tr>${logs.map((l) => `<tr><td style="white-space:nowrap">${new Date(l.em).toLocaleString("pt-BR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" })}</td><td>${esc(INFO_APPS[l.plataforma]?.nome || l.plataforma || "")}</td><td>${l.ok ? "✓" : "✗"} ${esc(l.acao || "")}</td><td style="font-size:.85rem">${esc(l.detalhe || "")}</td></tr>`).join("")}</table></div>` : `<p class="vazio">Nada ainda.</p>`}</div>`;
   $("#appsAtualizar").onclick = telaApps;
@@ -2561,10 +2564,22 @@ async function telaApps() {
     box.querySelector("[data-salvar-app]").onclick = async () => {
       const d = ler();
       if (d.ativo && !(d.client_id && (d.client_secret || porApp[pl]?.client_secret))) { msg.textContent = "Para ligar, preencha o Client ID e o Client Secret."; return; }
+      if (d.ativo && pl === "aiqfome" && !porApp[pl]?.ativo) { msg.textContent = "Salve as chaves com a integração desligada e clique em \"Autorizar loja no aiqfome\" — ela liga sozinha."; return; }
       if (d.ativo && INFO_APPS[pl].od && !d.base_url) { msg.textContent = "Preencha o endereço da API do app."; return; }
       const { error } = await sb.from("integracoes").update({ ...d, token: null, token_expira: null, atualizado_em: new Date().toISOString() }).eq("plataforma", pl);
       if (error) { msg.textContent = error.message; return; }
       msg.textContent = ""; aviso(`${INFO_APPS[pl].nome} salvo${d.ativo ? " e ligado" : ""}`, "ok"); telaApps();
+    };
+    const aut = box.querySelector("[data-autorizar-aiq]");
+    if (aut) aut.onclick = () => {
+      const c = porApp.aiqfome || {};
+      if (!c.client_id || !c.client_secret) { msg.textContent = "Cole o Client ID e o Client Secret e clique em Salvar antes de autorizar."; return; }
+      const st = crypto.randomUUID();
+      try { localStorage.setItem("aiqfomeState", st); } catch {}
+      if (location.hostname !== "marmitariacentral.com.br") { msg.textContent = "Abra o painel pelo endereço https://marmitariacentral.com.br/painel.html para autorizar."; return; }
+      const q = new URLSearchParams({ client_id: c.client_id, response_type: "code", redirect_uri: "https://marmitariacentral.com.br/aiqfome.html",
+        scope: "aqf:store:read aqf:order:read aqf:order:write", state: st, choose_tenants: "true" });
+      location.href = "https://id.magalu.com/login?" + q.toString();
     };
     box.querySelector("[data-testar-app]").onclick = async (e) => {
       const b = e.target; b.disabled = true; b.textContent = "Testando…"; msg.textContent = "";

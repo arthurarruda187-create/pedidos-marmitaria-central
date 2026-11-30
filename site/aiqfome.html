@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Autorizando aiqfome…</title>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#f6f3ef;color:#222;display:grid;place-items:center;min-height:100vh;margin:0;padding:1rem}
+  .c{background:#fff;border-radius:16px;box-shadow:0 6px 24px #0001;padding:2rem;max-width:440px;text-align:center}
+  h1{font-size:1.3rem;margin:.2rem 0 .8rem}.ok{color:#16a34a}.erro{color:#c62828}
+  a.b{display:inline-block;margin-top:1rem;background:#7b1fa2;color:#fff;padding:.7rem 1.2rem;border-radius:10px;text-decoration:none;font-weight:600}
+</style>
+</head>
+<body>
+<div class="c"><h1 id="t">Autorizando a loja no aiqfome…</h1><p id="m">Aguarde um instante.</p><a class="b" href="painel.html" id="v" hidden>Voltar ao painel</a></div>
+<script type="module">
+import { sb } from "./comum.js";
+import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
+const t = document.getElementById("t"), m = document.getElementById("m"), v = document.getElementById("v");
+const fim = (ok, texto) => { t.textContent = ok ? "✓ aiqfome conectado!" : "Não deu certo"; t.className = ok ? "ok" : "erro"; m.textContent = texto; v.hidden = false; };
+const q = new URLSearchParams(location.search);
+const code = q.get("code"), state = q.get("state");
+let esperado = null; try { esperado = localStorage.getItem("aiqfomeState"); } catch {}
+if (q.get("error")) fim(false, "O aiqfome não autorizou: " + (q.get("error_description") || q.get("error")));
+else if (!code) fim(false, "Esta página é aberta pelo aiqfome depois que a loja autoriza o sistema. Volte ao painel e clique em \"Autorizar loja no aiqfome\".");
+else if (!esperado || state !== esperado) fim(false, "A autorização não veio deste painel (código de segurança diferente). Volte ao painel e clique em \"Autorizar loja no aiqfome\" de novo.");
+else {
+  const { data: { session } } = await sb.auth.getSession();
+  if (!session) fim(false, "Entre no painel com o login da loja e clique em \"Autorizar loja no aiqfome\" de novo.");
+  else {
+    try {
+      const r = await fetch(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST",
+        headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` },
+        body: JSON.stringify({ acao: "aiqfome_autorizar", code }) });
+      const j = await r.json().catch(() => ({}));
+      try { localStorage.removeItem("aiqfomeState"); } catch {}
+      if (j.ok) fim(true, "Os pedidos do aiqfome vão entrar sozinhos na tela de Pedidos.");
+      else fim(false, j.erro || `Falhou (${r.status}).`);
+    } catch { fim(false, "Não consegui falar com o servidor. Tente de novo."); }
+  }
+}
+history.replaceState(null, "", location.pathname);
+</script>
+</body>
+</html>
