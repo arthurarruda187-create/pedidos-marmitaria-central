@@ -2517,7 +2517,10 @@ const INFO_APPS = {
       <li>Em <b>Meus apps</b>, crie um app <b>Centralizado</b> e marque os módulos Order e Merchant.</li>
       <li>Cole aqui o <b>Client ID</b> e o <b>Client Secret</b>. Antes da aprovação, use as chaves do app de teste e a loja de teste.</li>
       <li>Peça a <b>homologação</b>. Depois de aprovado, autorize a sua loja no Portal do Parceiro e cole o <b>ID da loja (merchant id)</b>.</li></ol>` },
-  "99food": { nome: "99Food", cor: "#ffb800", od: true, ajuda: `<p style="margin:.3rem 0">A 99Food usa o padrão <b>Open Delivery</b>. Peça o cadastro como software parceiro no Portal do Parceiro / suporte da 99Food. Eles passam o <b>endereço da API</b>, o <b>Client ID</b> e o <b>Client Secret</b>. Cadastre lá o endereço de aviso (webhook) abaixo.</p>` },
+  "99food": { nome: "99Food", cor: "#ffb800", od: true, ajuda: `<ol style="margin:.3rem 0 .4rem;padding-left:1.2rem">
+      <li>No <a href="https://developer-food.99app.com" target="_blank" rel="noopener">portal da 99Food</a>, em <b>Gerenciamento de aplicativo</b>, crie o aplicativo e vincule a loja.</li>
+      <li><b>Client ID</b> = <b>AppID_AppShopId</b> (o ID do app, um sublinhado e o ID da loja no app). <b>Client Secret</b> = a chave secreta do app.</li>
+      <li>Endereço da API: <b>https://openapi.99food.com/v4/opendelivery</b> (já vem preenchido). Não precisa de webhook: o sistema busca os pedidos a cada 30 s.</li></ol>` },
   aiqfome: { nome: "aiqfome", cor: "#7b1fa2", semLoja: true, ajuda: `<ol style="margin:.3rem 0 .4rem;padding-left:1.2rem">
       <li>No <a href="https://developer.aiqfome.com" target="_blank" rel="noopener">portal de desenvolvedor do aiqfome</a>, em <b>Meus aplicativos</b>, abra o app e copie o <b>Client ID</b> e o <b>Client Secret</b> para cá. Clique em <b>Salvar</b>.</li>
       <li>Clique em <b>Autorizar loja no aiqfome</b> e entre com o <b>e-mail do dono da loja no aiqfome</b>. Volta sozinho para cá já conectado.</li>
