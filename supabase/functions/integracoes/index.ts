@@ -51,7 +51,7 @@ async function chamar(cfg: Cfg, metodo: string, caminho: string, corpo?: unknown
   const texto = corpo === undefined ? "" : JSON.stringify(corpo);
   const headers: Record<string, string> = { Authorization: `Bearer ${token}`, Accept: "application/json", ...extra };
   if (corpo !== undefined) headers["Content-Type"] = "application/json";
-  if (od && cfg.plataforma !== "aiqfome") headers["X-App-Signature"] = await hmacHex(cfg.client_secret, texto);
+  if (od && cfg.plataforma === "keeta") headers["X-App-Signature"] = await hmacHex(cfg.client_secret, texto);
   if (!od && cfg.merchant_id && caminho.includes("events:polling")) headers["x-polling-merchants"] = cfg.merchant_id;
   const r = await fetch(base + caminho, { method: metodo, headers, body: corpo === undefined ? undefined : texto });
   if (r.status === 401) { await db.from("integracoes").update({ token: null, token_expira: null }).eq("plataforma", cfg.plataforma); cfg.token = null; }
@@ -180,7 +180,14 @@ async function buscarEventos(cfg: Cfg): Promise<Evento[]> {
     if (status === 204 || !Array.isArray(dados)) return [];
     return dados.map((e: any) => ({ id: e.id, codigo: e.code ?? e.fullCode, pedidoId: e.orderId, bruto: e }));
   }
-  const { status, dados } = await chamar(cfg, "GET", "/v1/events:polling");
+  let caminho = "/v1/events:polling";
+  if (cfg.plataforma === "99food") { // a 99Food exige o tipo de evento e a data inicial
+    const tipos = ["CREATED", "CONFIRMED", "READY_FOR_PICKUP", "DISPATCHED", "DELIVERED", "CONCLUDED", "CANCELLED", "CANCELLATION_REQUESTED", "ORDER_CANCELLATION_REQUEST"];
+    const q = new URLSearchParams(); tipos.forEach((t) => q.append("eventType", t));
+    q.set("fromTime", new Date(Date.now() - 12 * 3600000).toISOString().replace(/\.\d{3}Z$/, "Z"));
+    caminho += "?" + q.toString();
+  }
+  const { status, dados } = await chamar(cfg, "GET", caminho);
   const lista = status === 204 ? [] : Array.isArray(dados) ? dados : (dados?.events ?? []);
   return lista.map((e: any) => ({ id: e.eventId ?? e.id, codigo: e.eventType, pedidoId: e.orderId, bruto: e }));
 }
@@ -322,7 +329,7 @@ async function enviarStatus(cfg: Cfg, p: any, status: string) {
       try { const { dados } = await chamar(cfg, "GET", `/order/v1.0/orders/${id}/cancellationReasons`); if (Array.isArray(dados) && dados[0]?.cancelCodeId) codigo = dados[0].cancelCodeId; } catch { /* usa o padrão */ }
       await chamar(cfg, "POST", `/order/v1.0/orders/${id}/requestCancellation`, { reason: motivo, cancellationCode: codigo });
     } else await chamar(cfg, "POST", `/v1/orders/${id}/requestCancellation`, { reason: motivo, code: "SYSTEMIC_ISSUES", mode: "AUTO" });
-  } else if (status === "entregue" && cfg.plataforma === "aiqfome") {
+  } else if (status === "entregue" && (cfg.plataforma === "aiqfome" || cfg.plataforma === "99food")) {
     if (p.tipo !== "entrega" || p.entrega_pelo_app) return; // retirada / entrega do app: o aiqfome conclui
     if (!["saiu"].includes(p.api_sincronizado ?? "")) await ignorar4xx(() => chamar(cfg, "POST", `/v1/orders/${id}/dispatch`, {}));
     await chamar(cfg, "POST", `/v1/orders/${id}/delivered`, {});
