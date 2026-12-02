@@ -194,7 +194,21 @@ async function buscarEventos(cfg: Cfg): Promise<Evento[]> {
 async function confirmarEventos(cfg: Cfg, evs: Evento[]) {
   if (!evs.length) return;
   if (cfg.plataforma === "ifood") await chamar(cfg, "POST", "/order/v1.0/events/acknowledgment", evs.map((e) => ({ id: e.id })));
-  else await chamar(cfg, "POST", "/v1/events/acknowledgment", evs.map((e) => ({ id: e.id, orderId: e.pedidoId, eventType: e.codigo })));
+  else {
+    let lista = evs;
+    for (let tentativa = 0; tentativa < 3 && lista.length; tentativa++) {
+      try { await chamar(cfg, "POST", "/v1/events/acknowledgment", lista.map((e) => ({ id: e.id, orderId: e.pedidoId, eventType: e.codigo }))); return; }
+      catch (err) {
+        // o app recusou alguns tipos de evento (ex.: 422 "The selected 6.eventType is invalid"): tira esses e reconhece o resto
+        if (!(err instanceof ErroApp) || err.status !== 422) throw err;
+        const ruins = new Set([...err.message.matchAll(/(\d+)\.eventType/g)].map((m) => Number(m[1])));
+        if (!ruins.size) throw err;
+        const tipos = [...new Set([...ruins].map((i) => lista[i]?.codigo).filter(Boolean))];
+        await log(cfg.plataforma, "reconhecer eventos", false, `O app não aceita reconhecer estes tipos: ${tipos.join(", ")} (ignorados)`);
+        lista = lista.filter((_, i) => !ruins.has(i));
+      }
+    }
+  }
 }
 
 const NOVO = new Set(["PLC", "PLACED", "CREATED"]);
@@ -461,9 +475,14 @@ Deno.serve(async (req) => {
       let info = "Login no app OK.";
       if (cfg.plataforma === "aiqfome") { const { status } = await chamar(cfg, "GET", "/v1/events:polling"); info += ` Busca de pedidos respondeu ${status}.`; }
       if (cfg.plataforma === "ifood" && cfg.merchant_id) {
-        const { dados } = await chamar(cfg, "GET", `/merchant/v1.0/merchants/${cfg.merchant_id}/status`);
-        const st = Array.isArray(dados) ? dados.map((x: any) => `${x.operation ?? ""}: ${x.state ?? x.available ?? ""}`).join(", ") : "";
-        info += st ? ` Loja: ${st}` : "";
+        try {
+          const { dados } = await chamar(cfg, "GET", `/merchant/v1.0/merchants/${cfg.merchant_id}/status`);
+          const st = Array.isArray(dados) ? dados.map((x: any) => `${x.operation ?? ""}: ${x.state ?? x.available ?? ""}`).join(", ") : "";
+          info += st ? ` Loja: ${st}` : "";
+        } catch (e) {
+          if (!(e instanceof ErroApp && e.status === 403)) throw e;
+          info += " (O iFood não liberou a consulta do status da loja para este app — isso não atrapalha os pedidos.)";
+        }
       }
       await log(cfg.plataforma, "testar", true, info);
       return json({ ok: true, info });
