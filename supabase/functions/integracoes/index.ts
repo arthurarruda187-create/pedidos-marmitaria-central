@@ -204,7 +204,8 @@ async function confirmarEventos(cfg: Cfg, evs: Evento[]) {
         const ruins = new Set([...err.message.matchAll(/(\d+)\.eventType/g)].map((m) => Number(m[1])));
         if (!ruins.size) throw err;
         const tipos = [...new Set([...ruins].map((i) => lista[i]?.codigo).filter(Boolean))];
-        await log(cfg.plataforma, "reconhecer eventos", false, `O app não aceita reconhecer estes tipos: ${tipos.join(", ")} (ignorados)`);
+        const { data: ult } = await db.from("integracao_log").select("em").eq("plataforma", cfg.plataforma).eq("acao", "reconhecer eventos").order("id", { ascending: false }).limit(1).maybeSingle();
+        if (!ult || Date.now() - new Date(ult.em).getTime() > 6 * 3600000) await log(cfg.plataforma, "reconhecer eventos", true, `O app não aceita reconhecer estes tipos: ${tipos.join(", ")} (ignorados, sem problema)`);
         lista = lista.filter((_, i) => !ruins.has(i));
       }
     }
