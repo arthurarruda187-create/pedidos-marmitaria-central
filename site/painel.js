@@ -785,6 +785,13 @@ async function carregarIndiceClientes(forcar = false) {
     idx.set(p.cliente_telefone, { tel: p.cliente_telefone, nome: p.cliente_nome, end: p.endereco, bairro: p.bairro, tipo: p.tipo, itens: p.itens || [], quando: p.criado_em });
   }
   maisVendidos = [...cont.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id).slice(0, 12);
+  try { // clientes cadastrados/importados que ainda não pediram pelo sistema novo
+    const cads = await buscarTodos(() => sb.from("clientes").select("telefone,nome,endereco,bairro,ultima_compra_antes,criado_em").order("id"));
+    for (const c of cads) {
+      if (c.telefone && idx.has(c.telefone)) continue;
+      idx.set(c.telefone || "n:" + c.nome, { tel: c.telefone || "", nome: c.nome, end: c.endereco, bairro: c.bairro, tipo: c.endereco ? "entrega" : "retirada", itens: [], quando: c.ultima_compra_antes || c.criado_em });
+    }
+  } catch { /* tabela ainda não existe */ }
   return indiceClientes = idx;
 }
 
@@ -932,13 +939,13 @@ async function telaPdv() {
       cands = [...indiceClientes.values()].filter((x) => sem(x.nome).includes(nome))
         .sort((a, b) => (sem(b.nome).startsWith(nome) - sem(a.nome).startsWith(nome)) || (new Date(b.quando) - new Date(a.quando))).slice(0, 4);
     }
-    cands = cands.filter((c) => !(pdv.cliente.tel === c.tel && pdv.cliente.nome === c.nome));
+    cands = cands.filter((c) => !((pdv.cliente.tel || "") === c.tel && pdv.cliente.nome === c.nome));
     if (!cands.length) { box.innerHTML = ""; return; }
-    box.innerHTML = cands.map((c, k) => `<div class="sug-cli"><div><b>${esc(c.nome)}</b> <span class="muted" style="font-size:.8rem">${esc(foneBonito(c.tel))}</span><small>${c.end ? "📍 " + esc(c.end) + (c.bairro ? " · " + esc(c.bairro) : "") : "retirada"} · último ${dataBR(c.quando)}</small></div>
+    box.innerHTML = cands.map((c, k) => `<div class="sug-cli"><div><b>${esc(c.nome)}</b> <span class="muted" style="font-size:.8rem">${c.tel ? esc(foneBonito(c.tel)) : "sem telefone"}</span><small>${c.end ? "📍 " + esc(c.end) + (c.bairro ? " · " + esc(c.bairro) : "") : "retirada"}${c.quando ? " · último " + dataBR(c.quando) : ""}</small></div>
       <div class="acs"><button class="btn peq" data-usar-cli="${k}">Usar</button>${c.itens.length ? `<button class="btn sec peq" data-repetir-cli="${k}" title="Repetir o último pedido">↻</button>` : ""}</div></div>`).join("");
     const usar = (c) => {
-      Object.assign(pdv.cliente, { tel: c.tel, nome: c.nome, end: c.end || pdv.cliente.end });
-      const b = c.bairro && cd.bairros.find((x) => x.nome === c.bairro && x.ativo);
+      Object.assign(pdv.cliente, { tel: c.tel || pdv.cliente.tel, nome: c.nome, end: c.end || pdv.cliente.end });
+      const b = c.bairro && cd.bairros.find((x) => sem(x.nome) === sem(c.bairro) && x.ativo);
       if (c.end && !ehApp() && pdv.tipo !== "mesa") pdv.tipo = "entrega";
       if (b) pdv.cliente.bairro_id = b.id;
       pdv.assinatura = null;
@@ -1313,7 +1320,18 @@ async function telaFinanceiro() {
 // ======================================================================
 let buscaCli = "";
 async function telaClientes() {
-  C().innerHTML = `<div class="topo-pag">${botaoMenu()}<h1>Clientes</h1><input class="campo" id="cBusca" style="max-width:320px" placeholder="🔎 Nome ou telefone" value="${esc(buscaCli)}"></div><div id="cCorpo"><p class="muted">Carregando…</p></div>`;
+  C().innerHTML = `<div class="topo-pag">${botaoMenu()}<h1>Clientes</h1><input class="campo" id="cBusca" style="max-width:320px" placeholder="🔎 Nome ou telefone" value="${esc(buscaCli)}">
+    <label class="btn sec" style="cursor:pointer">📥 Importar planilha<input type="file" id="cImport" accept=".xlsx,.xls,.csv" hidden></label></div><div id="cImpMsg"></div><div id="cCorpo"><p class="muted">Carregando…</p></div>`;
+  $("#cImport").onchange = async (e) => {
+    const f = e.target.files?.[0]; if (!f) return;
+    const msg = $("#cImpMsg"); msg.innerHTML = `<p class="muted">Lendo ${esc(f.name)}…</p>`;
+    try {
+      const r = await importarClientes(f, (t) => { msg.innerHTML = `<p class="muted">${esc(t)}</p>`; });
+      msg.innerHTML = `<div class="caixa" style="border-left:4px solid #16a34a"><b>✓ ${r.salvos} clientes importados</b> <span class="muted">(${r.comTel} com telefone, ${r.salvos - r.comTel} só com nome${r.ignorados ? `, ${r.ignorados} linhas sem nome ignoradas` : ""})</span></div>`;
+      indiceClientes = null; telaClientes();
+    } catch (err) { msg.innerHTML = `<p class="erro">Não consegui importar: ${esc(err.message || String(err))}</p>`; }
+    e.target.value = "";
+  };
   let todos;
   try {
     todos = await buscarTodos(() => sb.from("pedidos").select("cliente_nome,cliente_telefone,total,criado_em,status,bairro,endereco").neq("status", "cancelado").not("cliente_telefone", "is", null).order("criado_em"));
@@ -1325,6 +1343,17 @@ async function telaClientes() {
     c.nome = p.cliente_nome; c.n++; c.v += num(p.total); c.ultimo = p.criado_em; c.bairro = p.bairro || c.bairro; c.end = p.endereco || c.end;
     m.set(p.cliente_telefone, c);
   }
+  let importados = 0;
+  try {
+    const cads = await buscarTodos(() => sb.from("clientes").select("telefone,nome,bairro,pedidos_antes,gasto_antes,ultima_compra_antes,criado_em").order("id"));
+    importados = cads.length;
+    for (const k of cads) {
+      const ant = k.ultima_compra_antes || k.criado_em;
+      const c = k.telefone && m.get(k.telefone);
+      if (c) { c.n += k.pedidos_antes; c.v += num(k.gasto_antes); if (ant < c.primeiro) c.primeiro = ant; c.bairro = c.bairro || k.bairro; continue; }
+      m.set(k.telefone || "n:" + k.nome, { tel: k.telefone || "", nome: k.nome, n: k.pedidos_antes, v: num(k.gasto_antes), primeiro: ant, ultimo: ant, bairro: k.bairro, end: null });
+    }
+  } catch { /* tabela ainda não existe */ }
   const clientes = [...m.values()].sort((a, b) => b.v - a.v);
   const lerLS = (k, d) => { try { return JSON.parse(localStorage.getItem(k)) ?? d; } catch { return d; } };
   const camp = lerLS("campanha", { ativa: false, dias: 30, msg: "Oi, {nome}! Sentimos sua falta aqui na {loja} 😊\nPra você voltar, use o cupom *VOLTA10* e ganhe 10% de desconto no próximo pedido:\n{link}" });
@@ -1350,9 +1379,9 @@ async function telaClientes() {
           <div><label class="rot">Mensagem <span class="muted">({nome}, {loja} e {link} são trocados sozinhos)</span></label><textarea class="campo" id="campMsg" rows="4">${esc(camp.msg)}</textarea></div></div>`
           : `<p class="muted" style="margin:0">Liste quem não pede há um tempo e mande uma mensagem com cupom pelo WhatsApp, um por um.</p>`}</div>
       <div class="caixa"><table class="t"><tr><th>Cliente</th><th>WhatsApp</th><th>Bairro</th><th class="num">Pedidos</th><th class="num">Total gasto</th><th class="num">Ticket</th><th>Último pedido</th><th></th></tr>
-      ${lista.slice(0, 300).map((c) => `<tr><td><b>${esc(c.nome)}</b></td><td>${esc(foneBonito(c.tel))}</td><td>${esc(c.bairro || "—")}</td><td class="num">${c.n}</td><td class="num">${brl(c.v)}</td><td class="num">${brl(c.v / c.n)}</td>
+      ${lista.slice(0, 300).map((c) => `<tr><td><b>${esc(c.nome)}</b></td><td>${c.tel ? esc(foneBonito(c.tel)) : '<span class="muted">—</span>'}</td><td>${esc(c.bairro || "—")}</td><td class="num">${c.n}</td><td class="num">${brl(c.v)}</td><td class="num">${c.n ? brl(c.v / c.n) : "—"}</td>
         <td>${dataBR(c.ultimo)} <span class="muted">(${dias(c.ultimo) === 0 ? "hoje" : dias(c.ultimo) + " dias"})</span></td>
-        <td style="white-space:nowrap">${camp.ativa ? `<a class="btn ${enviados[c.tel] ? "sec" : ""} peq" data-camp="${esc(c.tel)}" target="_blank" href="https://wa.me/${foneWhats(c.tel)}?text=${encodeURIComponent(textoCamp(c))}">📣 ${enviados[c.tel] ? "enviado " + dataBR(enviados[c.tel]).slice(0, 5) : "Enviar"}</a>`
+        <td style="white-space:nowrap">${!c.tel ? "" : camp.ativa ? `<a class="btn ${enviados[c.tel] ? "sec" : ""} peq" data-camp="${esc(c.tel)}" target="_blank" href="https://wa.me/${foneWhats(c.tel)}?text=${encodeURIComponent(textoCamp(c))}">📣 ${enviados[c.tel] ? "enviado " + dataBR(enviados[c.tel]).slice(0, 5) : "Enviar"}</a>`
           : `<a class="btn sec peq" target="_blank" href="https://wa.me/${foneWhats(c.tel)}?text=${encodeURIComponent(`Olá, ${c.nome.split(" ")[0]}! Aqui é da ${loja.nome} 😊`)}">💬</a>`}</td></tr>`).join("") || `<tr><td colspan="8" class="vazio">Nenhum cliente encontrado</td></tr>`}</table>
       ${lista.length > 300 ? `<p class="muted">Mostrando 300 de ${lista.length}. Use a busca.</p>` : ""}</div>`;
   };
@@ -1367,6 +1396,69 @@ async function telaClientes() {
     enviados[a.dataset.camp] = new Date().toISOString(); salvarCamp(); setTimeout(desenhar, 300);
   });
   desenhar();
+}
+
+// Importa a planilha de clientes do sistema antigo (Anota AI e parecidos): Nome, Telefone, Endereço, Complemento,
+// Qtd. Pedidos, Valor Total, Última Compra, Observação Interna. O CPF/CNPJ não é importado.
+async function importarClientes(arquivo, progresso) {
+  const XLSX = await import("https://cdn.sheetjs.com/xlsx-0.20.3/package/xlsx.mjs");
+  const wb = XLSX.read(await arquivo.arrayBuffer(), { type: "array" });
+  const linhas = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: null, raw: true });
+  const sem = (t) => String(t ?? "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+  const col = (l, ...nomes) => { for (const k of Object.keys(l)) if (nomes.includes(sem(k))) return l[k]; return null; };
+  const fone = (t) => {
+    for (const parte of String(t ?? "").split(/[;,/|]/)) {
+      let d = parte.replace(/\D/g, "");
+      if (/^(0|400|300|800)/.test(d)) continue; // central do iFood/aplicativo (número mascarado), não é o do cliente
+      if (d.startsWith("55") && d.length >= 12) d = d.slice(2);
+      if (d.length === 8 || d.length === 9) d = "43" + d;
+      if (d.length === 10 || d.length === 11) return d;
+    }
+    return null;
+  };
+  const dataISO = (v) => {
+    if (v == null || v === "") return null;
+    if (typeof v === "number") { const d = new Date(Math.round((v - 25569) * 86400000)); return isNaN(d) ? null : d.toISOString().slice(0, 10); }
+    const m = String(v).match(/(\d{1,2})\/(\d{1,2})\/(\d{4})/); return m ? `${m[3]}-${m[2].padStart(2, "0")}-${m[1].padStart(2, "0")}` : null;
+  };
+  const numero = (v) => typeof v === "number" ? v : Number(String(v ?? "0").replace(/\./g, "").replace(",", ".")) || 0;
+  // número que aparece em vários clientes diferentes também é central de aplicativo: descarta
+  const freq = new Map(); linhas.forEach((l) => { const t = fone(col(l, "telefone", "celular", "whatsapp", "fone")); if (t) freq.set(t, (freq.get(t) || 0) + 1); });
+  const porChave = new Map(); let ignorados = 0;
+  for (const l of linhas) {
+    const nome = String(col(l, "nome", "cliente", "nome do cliente") ?? "").trim().replace(/\s+/g, " ");
+    if (!nome) { ignorados++; continue; }
+    let tel = fone(col(l, "telefone", "celular", "whatsapp", "fone"));
+    if (tel && freq.get(tel) > 3) tel = null;
+    const ends = String(col(l, "endereco", "enderecos") ?? "").split(";").map((t) => t.trim()).filter(Boolean).map((t) => {
+      const m = t.match(/^([^,]+),\s*(.+?)\s+-\s+(.+)$/);
+      return m ? { cidade: m[1].trim(), bairro: m[2].trim(), endereco: m[3].trim(), texto: t } : { cidade: null, bairro: null, endereco: t, texto: t };
+    });
+    // endereço principal: o que mais se repete (de preferência em Apucarana); empate fica o último da lista
+    const conta = new Map(); ends.forEach((e, i) => conta.set(e.texto, { e, n: (conta.get(e.texto)?.n || 0) + 1, i }));
+    const princ = [...conta.values()].sort((a, b) => ((sem(b.e.cidade) === "apucarana") - (sem(a.e.cidade) === "apucarana")) || b.n - a.n || b.i - a.i)[0]?.e;
+    const chave = tel || "nome:" + sem(nome);
+    const ja = porChave.get(chave);
+    if (ja) { // mesmo cliente repetido na planilha: soma o histórico
+      ja.pedidos_antes += Math.round(numero(col(l, "qtd. pedidos", "qtd pedidos", "pedidos")));
+      ja.gasto_antes = Math.round((ja.gasto_antes + numero(col(l, "valor total", "total"))) * 100) / 100;
+      const u = dataISO(col(l, "ultima compra", "última compra")); if (u && (!ja.ultima_compra_antes || u > ja.ultima_compra_antes)) ja.ultima_compra_antes = u;
+      if (!ja.endereco && princ) Object.assign(ja, { endereco: princ.endereco, bairro: princ.bairro, cidade: princ.cidade });
+      continue;
+    }
+    porChave.set(chave, { chave, telefone: tel, nome, endereco: princ?.endereco || null, bairro: princ?.bairro || null, cidade: princ?.cidade || null,
+      enderecos: ends.map(({ texto, ...r }) => r), pedidos_antes: Math.round(numero(col(l, "qtd. pedidos", "qtd pedidos", "pedidos"))),
+      gasto_antes: Math.round(numero(col(l, "valor total", "total")) * 100) / 100, ultima_compra_antes: dataISO(col(l, "ultima compra", "última compra")),
+      obs: col(l, "observacao interna", "observacao") || null, origem: "importado" });
+  }
+  const todos = [...porChave.values()];
+  if (!todos.length) throw new Error("A planilha não tem a coluna \"Nome\" ou está vazia.");
+  for (let i = 0; i < todos.length; i += 400) {
+    progresso?.(`Salvando ${Math.min(i + 400, todos.length)} de ${todos.length}…`);
+    const { error } = await sb.from("clientes").upsert(todos.slice(i, i + 400), { onConflict: "chave" });
+    if (error) throw error;
+  }
+  return { salvos: todos.length, comTel: todos.filter((c) => c.telefone).length, ignorados };
 }
 
 // ======================================================================
