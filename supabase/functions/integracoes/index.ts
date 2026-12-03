@@ -227,6 +227,19 @@ const PRONTO = new Set(["RTP", "READY_FOR_PICKUP"]);
 const PEDIU_CODIGO = new Set(["DDCR", "DELIVERY_DROP_CODE_REQUESTED"]);
 const ORDEM = ["novo", "preparo", "pronto", "saiu", "entregue"];
 
+// tipos de aviso no formato próprio da 99Food (orderNew, orderConfirm, orderReady, orderCancel...) → código Open Delivery
+function codigoNativo(tipo: string): string | null {
+  const t = tipo.toLowerCase();
+  if (!t) return null;
+  if (/cancel/.test(t)) return /request|apply|ask/.test(t) && !/agree|success|done|confirm/.test(t) ? null : "CANCELLED";
+  if (/new|creat|place/.test(t)) return "CREATED";
+  if (/finish|complete|conclu|deliver(ed|y_?done)|arriv/.test(t)) return "CONCLUDED";
+  if (/dispatch|deliver|ontheway|on_the_way|pickedup|picked_up|depart|sending/.test(t)) return "DISPATCHED";
+  if (/ready|prepared|cooked/.test(t)) return "READY_FOR_PICKUP";
+  if (/confirm|accept/.test(t)) return "CONFIRMED";
+  return null;
+}
+
 async function pedidoDoApp(cfg: Cfg, apiId: string) {
   const { data } = await db.from("pedidos").select("*").eq("canal", cfg.plataforma).eq("api_pedido_id", apiId).maybeSingle();
   return data;
@@ -304,7 +317,26 @@ async function onboardingAiq(cfg: Cfg, forcar = false) {
   await log("aiqfome", "onboarding", r.ok, `loja ${lojaId} → ${r.status} ${t.slice(0, 300)}`);
 }
 
+// Repescagem: pedido avisado pelo app nas últimas 6 h que ainda não entrou (a busca falhou na hora) é buscado de novo
+// a cada ~2 min, até 15 tentativas.
+async function repescar(cfg: Cfg) {
+  const desde = new Date(Date.now() - 6 * 3600000).toISOString();
+  const { data: avisos } = await db.from("integracao_log").select("detalhe").eq("plataforma", cfg.plataforma).eq("acao", "aviso recebido").gte("em", desde).limit(300);
+  const ids = new Set<string>();
+  for (const a of avisos ?? []) for (const m of String(a.detalhe ?? "").match(/pedidos: ([\w,-]+)/)?.[1]?.split(",") ?? []) if (m && m !== "nenhum") ids.add(m);
+  if (!ids.size) return;
+  const { data: ja } = await db.from("pedidos").select("api_pedido_id").eq("canal", cfg.plataforma).in("api_pedido_id", [...ids]);
+  for (const r of ja ?? []) ids.delete(r.api_pedido_id);
+  for (const id of ids) {
+    const { data: tent } = await db.from("integracao_log").select("em").eq("plataforma", cfg.plataforma).eq("acao", "repescagem").like("detalhe", `${id}%`).gte("em", desde).order("id", { ascending: false }).limit(15);
+    if ((tent?.length ?? 0) >= 15 || (tent?.[0] && Date.now() - new Date(tent[0].em).getTime() < 110000)) continue;
+    try { await criarPedido(cfg, id); await log(cfg.plataforma, "repescagem", true, `${id}: pedido buscado de novo e lançado`); }
+    catch (err) { await log(cfg.plataforma, "repescagem", false, `${id}: ${(err as Error).message}`); }
+  }
+}
+
 async function sincronizar(cfg: Cfg) {
+  if (cfg.plataforma === "99food") await repescar(cfg).catch((e) => log("99food", "repescagem", false, (e as Error).message));
   let evs: Evento[];
   try { evs = await buscarEventos(cfg); }
   catch (e) {
@@ -411,36 +443,34 @@ Deno.serve(async (req) => {
     const assinado = !!assinatura && (assinatura.toLowerCase() === hex || assinatura === b64);
     const lista = Array.isArray(b) ? b : [b];
     if (!assinado) {
-      // Assinatura não confere: não confia no conteúdo. Só usa o aviso para buscar o pedido direto na API do app
-      // (com o nosso login), então só entra pedido que existe de verdade na loja. Mudanças de status ficam para a sincronização.
-      // formato do aviso: só os nomes dos campos e os números de pedido (sem dados do cliente)
+      // Aviso sem assinatura (a 99Food manda no formato próprio: {app_id, app_shop_id, type, data:{order_id}}).
+      // O pedido em si sempre é buscado na API do app com o nosso login, então só entra pedido que existe de verdade.
       const estrutura = (o: any, n = 0): string => o && typeof o === "object" && n < 3
         ? (Array.isArray(o) ? `[${o.length ? estrutura(o[0], n + 1) : ""}]` : `{${Object.keys(o).slice(0, 25).map((k) => k + (o[k] && typeof o[k] === "object" ? ":" + estrutura(o[k], n + 1) : "")).join(",")}}`) : "";
-      const ids: string[] = []; const tipos: string[] = [];
+      const ids: string[] = [];
       const achar = (o: any, n = 0) => {
         if (!o || typeof o !== "object" || n > 4) return;
         for (const [k, v] of Object.entries(o)) {
           if (/^(order_?id|orderid|id_pedido)$/i.test(k) && (typeof v === "string" || typeof v === "number")) ids.push(String(v));
-          else if (/^(event_?type|type|code|event|status)$/i.test(k) && typeof v === "string") tipos.push(v);
           else if (v && typeof v === "object") achar(v, n + 1);
         }
       };
       achar(b);
-      await log(webhookDe, "aviso recebido", ids.length > 0, `formato: ${estrutura(b)}; tipo: ${tipos.join(",") || "?"}; pedidos: ${ids.join(",") || "nenhum"}`);
-      for (const e of [...new Set(ids)].map((id) => ({ orderId: id, eventType: tipos[0] }))) {
-        const id = e.orderId;
-        if (!id || typeof id !== "string" || id.length > 80) continue;
+      const tipo = String(b.type ?? b.eventType ?? b.event ?? b.data?.type ?? "");
+      // o aviso é da nossa loja? (o app_id é o começo do client_id; a loja é o resto do client_id ou o merchant_id)
+      const [appId, ...resto] = String(cfg.client_id ?? "").split("_");
+      const daLoja = !!b.app_id && String(b.app_id) === appId && (!b.app_shop_id || [resto.join("_"), String(cfg.merchant_id ?? "")].includes(String(b.app_shop_id)));
+      await log(webhookDe, "aviso recebido", ids.length > 0, `tipo: ${tipo || "?"}; pedidos: ${[...new Set(ids)].join(",") || "nenhum"}${daLoja ? "" : `; loja não confere (app ${b.app_id ?? "?"} / loja ${b.app_shop_id ?? "?"})`}; formato: ${estrutura(b)}`);
+      const codigo = codigoNativo(tipo);
+      for (const id of [...new Set(ids)]) {
+        if (id.length > 40 || !/^[\w-]+$/.test(id)) continue;
         try {
-          const p = await pedidoDoApp(cfg, id);
-          if (!p) await criarPedido(cfg, id);
-          else if (CANCELOU.has(String(e.eventType || "").toUpperCase()) || /cancel/i.test(String(e.eventType || ""))) { // confere na API se foi cancelado mesmo
-            const { dados } = await chamar(cfg, "GET", `/v1/orders/${id}`);
-            if (/CANCEL/i.test(String(dados?.status ?? dados?.orderStatus ?? dados?.lastEvent ?? ""))) await processar(cfg, { id: "cancel-" + id, codigo: "CANCELLED", pedidoId: id, bruto: e });
-          }
-        }
-        catch (err) { await log(webhookDe, `webhook ${e.eventType}`, false, (err as Error).message); }
+          if (!(await pedidoDoApp(cfg, id))) await criarPedido(cfg, id);
+          // mudança de status só vale quando o aviso é da nossa loja (e nunca volta o pedido para trás)
+          if (codigo && !NOVO.has(codigo) && daLoja) await processar(cfg, { id: `${tipo}-${id}`, codigo, pedidoId: id, bruto: {} });
+        } catch (err) { await log(webhookDe, `aviso ${tipo}`, false, `pedido ${id}: ${(err as Error).message}`); }
       }
-      return json({ ok: true }, 202);
+      return json({ ok: true }, 200);
     }
     for (const e of lista) {
       try { await processar(cfg, { id: e.eventId ?? e.id, codigo: e.eventType, pedidoId: e.orderId, bruto: e }); }
