@@ -1327,8 +1327,8 @@ async function telaClientes() {
     const msg = $("#cImpMsg"); msg.innerHTML = `<p class="muted">Lendo ${esc(f.name)}…</p>`;
     try {
       const r = await importarClientes(f, (t) => { msg.innerHTML = `<p class="muted">${esc(t)}</p>`; });
-      msg.innerHTML = `<div class="caixa" style="border-left:4px solid #16a34a"><b>✓ ${r.salvos} clientes importados</b> <span class="muted">(${r.comTel} com telefone, ${r.salvos - r.comTel} só com nome${r.ignorados ? `, ${r.ignorados} linhas sem nome ignoradas` : ""})</span></div>`;
-      indiceClientes = null; telaClientes();
+      const ok = `<div class="caixa" style="border-left:4px solid #16a34a"><b>✓ ${r.salvos} clientes importados</b> <span class="muted">(${r.comTel} com telefone, ${r.salvos - r.comTel} só com nome${r.ignorados ? `, ${r.ignorados} linhas sem nome ignoradas` : ""})</span></div>`;
+      indiceClientes = null; await telaClientes(); const m2 = $("#cImpMsg"); if (m2) m2.innerHTML = ok;
     } catch (err) { msg.innerHTML = `<p class="erro">Não consegui importar: ${esc(err.message || String(err))}</p>`; }
     e.target.value = "";
   };
