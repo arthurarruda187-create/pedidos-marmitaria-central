@@ -62,7 +62,7 @@ async function chamar(cfg: Cfg, metodo: string, caminho: string, corpo?: unknown
   const r = await fetch(base + caminho, { method: metodo, headers, body: corpo === undefined ? undefined : texto });
   if (r.status === 401) { await db.from("integracoes").update({ token: null, token_expira: null }).eq("plataforma", cfg.plataforma); cfg.token = null; }
   const t = await r.text();
-  let dados: any = null; try { dados = t ? JSON.parse(t) : null; } catch { dados = t; }
+  let dados: any = null; try { dados = t ? JSON.parse(t.replace(/("[^"\\]*"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"')) : null; } catch { dados = t; }
   if (!r.ok) throw new ErroApp(`${metodo} ${caminho} → ${r.status} ${typeof dados === "string" ? dados.slice(0, 200) : JSON.stringify(dados)?.slice(0, 200)}`, r.status);
   return { status: r.status, dados };
 }
@@ -397,7 +397,8 @@ Deno.serve(async (req) => {
   if (req.method !== "POST") return json({ erro: "Método não permitido" }, 405);
   const url = new URL(req.url);
   const bruto = await req.text();
-  let b: any = {}; try { b = bruto ? JSON.parse(bruto) : {}; } catch { return json({ erro: "JSON inválido" }, 400); }
+  // números enormes (ids de pedido do 99Food) viram texto antes de ler, senão perdem os últimos dígitos
+  let b: any = {}; try { b = bruto ? JSON.parse(bruto.replace(/("[^"\\]*"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"')) : {}; } catch { return json({ erro: "JSON inválido" }, 400); }
 
   // Open Delivery empurrando evento (webhook)
   const webhookDe = url.searchParams.get("plataforma");
@@ -432,7 +433,7 @@ Deno.serve(async (req) => {
         try {
           const p = await pedidoDoApp(cfg, id);
           if (!p) await criarPedido(cfg, id);
-          else if (CANCELOU.has(String(e.eventType || "").toUpperCase())) { // confere na API se foi cancelado mesmo
+          else if (CANCELOU.has(String(e.eventType || "").toUpperCase()) || /cancel/i.test(String(e.eventType || ""))) { // confere na API se foi cancelado mesmo
             const { dados } = await chamar(cfg, "GET", `/v1/orders/${id}`);
             if (/CANCEL/i.test(String(dados?.status ?? dados?.orderStatus ?? dados?.lastEvent ?? ""))) await processar(cfg, { id: "cancel-" + id, codigo: "CANCELLED", pedidoId: id, bruto: e });
           }
