@@ -32,6 +32,12 @@ type Evento = { id: string; codigo: string; pedidoId: string; bruto: unknown };
 
 class ErroApp extends Error { constructor(msg: string, public status = 0) { super(msg); } }
 
+// mesmo aviso no máximo uma vez a cada 10 minutos (não enche o histórico)
+async function logLimitado(plataforma: string, acao: string, detalhe: string) {
+  const { data: ult } = await db.from("integracao_log").select("em").eq("plataforma", plataforma).eq("acao", acao).order("id", { ascending: false }).limit(1).maybeSingle();
+  if (ult && Date.now() - new Date(ult.em).getTime() < 10 * 60000) return;
+  await log(plataforma, acao, false, detalhe);
+}
 async function log(plataforma: string, acao: string, ok: boolean, detalhe = "", pedido_id: string | null = null) {
   await db.from("integracao_log").insert({ plataforma, acao, ok, detalhe: String(detalhe).slice(0, 1000), pedido_id });
 }
@@ -398,9 +404,31 @@ Deno.serve(async (req) => {
   if (webhookDe) {
     const cfg = await config(webhookDe);
     if (!cfg?.ativo || !cfg.client_secret) return json({ erro: "integração desligada" }, 404);
-    const assinatura = req.headers.get("x-app-signature") ?? "";
-    if (assinatura.toLowerCase() !== (await hmacHex(cfg.client_secret, bruto))) { await log(webhookDe, "webhook", false, "assinatura inválida"); return json({ erro: "assinatura inválida" }, 401); }
+    const assinatura = (req.headers.get("x-app-signature") ?? req.headers.get("x-signature") ?? "").trim().replace(/^sha256=/i, "");
+    const hex = await hmacHex(cfg.client_secret, bruto);
+    const b64 = btoa(String.fromCharCode(...(hex.match(/../g) ?? []).map((h) => parseInt(h, 16))));
+    const assinado = !!assinatura && (assinatura.toLowerCase() === hex || assinatura === b64);
     const lista = Array.isArray(b) ? b : [b];
+    if (!assinado) {
+      // Assinatura não confere: não confia no conteúdo. Só usa o aviso para buscar o pedido direto na API do app
+      // (com o nosso login), então só entra pedido que existe de verdade na loja. Mudanças de status ficam para a sincronização.
+      const nomes = [...req.headers.keys()].filter((k) => k.startsWith("x-")).join(",");
+      await logLimitado(webhookDe, "webhook sem assinatura válida", `cabeçalhos: ${nomes}; assinatura recebida: ${assinatura ? assinatura.length + " caracteres" : "nenhuma"}; eventos: ${lista.map((e) => e.eventType).join(",")}`);
+      for (const e of lista) {
+        const id = e.orderId ?? e.order_id;
+        if (!id || typeof id !== "string" || id.length > 80) continue;
+        try {
+          const p = await pedidoDoApp(cfg, id);
+          if (!p) await criarPedido(cfg, id);
+          else if (CANCELOU.has(String(e.eventType || "").toUpperCase())) { // confere na API se foi cancelado mesmo
+            const { dados } = await chamar(cfg, "GET", `/v1/orders/${id}`);
+            if (/CANCEL/i.test(String(dados?.status ?? dados?.orderStatus ?? dados?.lastEvent ?? ""))) await processar(cfg, { id: e.eventId, codigo: "CANCELLED", pedidoId: id, bruto: e });
+          }
+        }
+        catch (err) { await log(webhookDe, `webhook ${e.eventType}`, false, (err as Error).message); }
+      }
+      return json({ ok: true }, 202);
+    }
     for (const e of lista) {
       try { await processar(cfg, { id: e.eventId ?? e.id, codigo: e.eventType, pedidoId: e.orderId, bruto: e }); }
       catch (err) { await log(webhookDe, `webhook ${e.eventType}`, false, (err as Error).message); }
