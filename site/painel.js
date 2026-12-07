@@ -29,7 +29,7 @@ async function iniciar() {
   $("#emailLogado").textContent = session.user?.email || "";
   $("#telaLogin").classList.add("oculto");
   $("#app").classList.remove("oculto");
-  $("#linkCardapio").href = new URL("./", location.href).href;
+  $("#linkCardapio").href = enderecoSite();
   ligarBotaoInstalar($("#btnInstalar"), "o Painel da Loja");
   await Promise.all([carregarLoja(), carregarEntregadores()]);
   await carregarPedidos();
@@ -87,6 +87,8 @@ document.querySelectorAll("#menu button").forEach((b) => b.onclick = () => irPar
     if (e.key === "Enter") { $("#lateral").classList.remove("aberta"); if (aba !== "pedidos") irPara("pedidos"); }
   };
 }
+// endereço público do site (links do cardápio, WhatsApp, avaliação, QR das mesas): sempre o domínio da loja
+const enderecoSite = () => /github\.io$/.test(location.hostname) ? "https://marmitariacentral.com.br/" : new URL("./", location.href).href;
 const botaoMenu = () => `<button class="btn sec menu-movel" onclick="document.getElementById('lateral').classList.add('aberta')">☰</button>`;
 document.addEventListener("click", (e) => { const l = $("#lateral"); if (l.classList.contains("aberta") && !l.contains(e.target) && !e.target.closest(".menu-movel")) l.classList.remove("aberta"); });
 
@@ -1525,7 +1527,7 @@ async function telaClientes() {
   const camp = lerLS("campanha", { ativa: false, dias: 30, msg: "Oi, {nome}! Sentimos sua falta aqui na {loja} 😊\nPra você voltar, use o cupom *VOLTA10* e ganhe 10% de desconto no próximo pedido:\n{link}" });
   const enviados = lerLS("campanhaEnviados", {});
   const salvarCamp = () => { try { localStorage.setItem("campanha", JSON.stringify(camp)); localStorage.setItem("campanhaEnviados", JSON.stringify(enviados)); } catch {} };
-  const linkCard = new URL("./", location.href).href;
+  const linkCard = enderecoSite();
   const textoCamp = (c) => camp.msg.replaceAll("{nome}", c.nome.split(" ")[0]).replaceAll("{loja}", loja.nome).replaceAll("{link}", linkCard);
   const desenhar = () => {
     const t = buscaCli.trim().toLowerCase(), td = t.replace(/\D/g, "");
@@ -2711,7 +2713,7 @@ async function abrirContaMesa(mesa, depois = () => {}) {
 }
 let timerMesas = null;
 async function telaMesas() {
-  const base = new URL("./", location.href).href;
+  const base = enderecoSite();
   C().innerHTML = `<div class="topo-pag">${botaoMenu()}<h1>Mesas</h1></div>
     <div class="caixa"><h2>Mesas agora <small class="muted" style="font-weight:400">· toque numa mesa ocupada para ver a conta e fechar</small></h2><div id="mapaMesas" class="mapa-mesas"><p class="muted">Carregando…</p></div></div>
     <div class="caixa"><h2>Configuração</h2>
@@ -2915,7 +2917,7 @@ async function telaWhatsapp() {
       : `<p class="vazio">Nenhuma mensagem enviada ainda.</p>`}</div>`;
 
   $("#wAtivo").onchange = async (e) => {
-    const { error } = await sb.from("loja").update({ whatsapp_auto: e.target.checked, site_url: new URL("./", location.href).href }).eq("id", 1);
+    const { error } = await sb.from("loja").update({ whatsapp_auto: e.target.checked, site_url: enderecoSite() }).eq("id", 1);
     if (error) { e.target.checked = !e.target.checked; return aviso(error.message, "erro"); }
     await carregarLoja(); telaWhatsapp(); aviso(e.target.checked ? "WhatsApp automático ligado" : "WhatsApp automático desligado", "ok");
   };
@@ -2944,7 +2946,7 @@ async function telaWhatsapp() {
     }
     const { error } = await sb.from("config_privada").update(d).eq("id", 1);
     if (error) return $("#zErro").textContent = error.message;
-    await sb.from("loja").update({ site_url: new URL("./", location.href).href }).eq("id", 1);
+    await sb.from("loja").update({ site_url: enderecoSite() }).eq("id", 1);
     aviso("Conexão salva", "ok"); telaWhatsapp();
   };
   $("#zTeste").onclick = async () => {
@@ -3166,7 +3168,7 @@ function telaLoja() {
   const l = loja;
   const ck = (c, t) => `<label class="check"><input type="checkbox" data-c="${c}" ${l[c] ? "checked" : ""}>${t}</label>`;
   const tx = (c, t, extra = "") => `<div><label class="rot">${t}</label><input class="campo" data-c="${c}" value="${esc(l[c] ?? "")}" ${extra}></div>`;
-  const linkCardapio = new URL("./", location.href).href;
+  const linkCardapio = enderecoSite();
   C().innerHTML = `<div class="topo-pag">${botaoMenu()}<h1>Loja</h1></div>
     <div class="caixa"><h2>Link do cardápio</h2>
       <div style="display:flex;gap:.5rem"><input class="campo" readonly value="${esc(linkCardapio)}" id="lkC"><button class="btn sec" id="copLk">Copiar</button></div>
