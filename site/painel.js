@@ -74,6 +74,19 @@ function irPara(nome) {
   ABAS[nome]();
 }
 document.querySelectorAll("#menu button").forEach((b) => b.onclick = () => irPara(b.dataset.aba));
+// pesquisa de pedidos no menu lateral: funciona de qualquer tela (leva para Pedidos já filtrado)
+{
+  const mb = $("#mBusca"); let tM;
+  mb.oninput = () => { clearTimeout(tM); tM = setTimeout(() => {
+    buscaPed = mb.value.trim();
+    if (aba !== "pedidos") irPara("pedidos"); else telaPedidos();
+    if (matchMedia("(min-width: 900px)").matches) mb.focus();
+  }, 250); };
+  mb.onkeydown = (e) => {
+    if (e.key === "Escape") { mb.value = ""; buscaPed = ""; if (aba === "pedidos") telaPedidos(); }
+    if (e.key === "Enter") { $("#lateral").classList.remove("aberta"); if (aba !== "pedidos") irPara("pedidos"); }
+  };
+}
 const botaoMenu = () => `<button class="btn sec menu-movel" onclick="document.getElementById('lateral').classList.add('aberta')">☰</button>`;
 document.addEventListener("click", (e) => { const l = $("#lateral"); if (l.classList.contains("aberta") && !l.contains(e.target) && !e.target.closest(".menu-movel")) l.classList.remove("aberta"); });
 
@@ -557,6 +570,7 @@ function telaPedidos() {
   C().querySelectorAll("[data-receberfim]").forEach((b) => b.onclick = () => acao("receber", b.dataset.receberfim));
   C().querySelectorAll("[data-editarfim]").forEach((b) => b.onclick = () => editarPedido(pedidos.get(b.dataset.editarfim)));
   const ib = $("#pedBusca");
+  const mbl = $("#mBusca"); if (mbl && document.activeElement !== mbl && mbl.value !== buscaPed) mbl.value = buscaPed;
   let tB; ib.oninput = () => { clearTimeout(tB); tB = setTimeout(() => { buscaPed = ib.value; telaPedidos(); }, 250); };
   ib.onkeydown = (e) => { if (e.key === "Escape") { buscaPed = ""; telaPedidos(); } if (e.key === "Enter" && buscaPed && !lista.length) $("#pedBuscaTodos")?.click(); };
   if (focoBusca != null) { ib.focus(); ib.setSelectionRange(focoBusca, focoBusca); }

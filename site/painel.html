@@ -251,6 +251,10 @@
 .editando-pdv{background:#fef3c7;border:1px solid #fcd34d;color:#78350f;border-radius:10px;padding:.5rem .7rem;margin-bottom:.6rem;font-size:.9rem;display:flex;gap:.6rem;align-items:center;justify-content:space-between}
 .busca-ped{display:flex;gap:.4rem;align-items:center;margin:0 0 .8rem}
 .busca-ped .campo{max-width:520px}
+.busca-lat{padding:0 .3rem .6rem}
+.busca-lat input{width:100%;box-sizing:border-box;background:#27272a;border:1px solid #3f3f46;color:#fff;border-radius:9px;padding:.55rem .7rem;font:inherit;font-size:.88rem;outline:none}
+.busca-lat input::placeholder{color:#a1a1aa}
+.busca-lat input:focus{border-color:var(--cor);background:#18181b}
 .troco{display:flex;gap:.35rem;flex-wrap:wrap;align-items:center}.troco-info{margin-top:.35rem;background:#ecfdf3;color:#065f46;padding:.4rem .6rem;border-radius:8px;font-size:.9rem}
 .totais{margin-top:.9rem;font-size:.92rem}.totais>div{display:flex;justify-content:space-between}.totais .total{font-weight:800;font-size:1.25rem;margin-top:.3rem}
 .btn.grande{padding:1rem;font-size:1.08rem;margin-top:.4rem}
@@ -342,6 +346,7 @@ code{background:#f4f4f5;padding:0 .3rem;border-radius:4px;font-size:.85em}
 <div id="app" class="estrutura oculto">
   <aside class="lateral" id="lateral">
     <div class="marca"><div class="lg" id="mLogo"></div><span id="mNome">Painel</span></div>
+    <div class="busca-lat"><input id="mBusca" type="search" placeholder="🔎 Pesquisar pedido" autocomplete="off" title="Nº, nome, telefone, endereço ou produto"></div>
     <nav id="menu">
       <div class="grupo-t">Operação</div>
       <button data-aba="pedidos" class="ativa">📋 Pedidos <span class="cont oculto" id="contNovos"></span></button>
