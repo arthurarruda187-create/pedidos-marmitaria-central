@@ -80,13 +80,28 @@ Deno.serve(async (req) => {
   const balcao = entrada.canal === "balcao";
   if (balcao && !(await ehAdmin(req))) return json({ erro: "Somente a loja pode lançar pedido de balcão." }, 403);
 
+  // Editar um pedido lançado no balcão (só a loja): recalcula tudo e atualiza o mesmo pedido (mantém número, hora e situação)
+  const editarId = typeof (entrada as any).editar_id === "string" ? (entrada as any).editar_id : null;
+  let original: any = null;
+  if (editarId) {
+    if (!balcao) return json({ erro: "Só pedidos do balcão podem ser editados." }, 403);
+    const { data: o } = await db.from("pedidos").select("*").eq("id", editarId).maybeSingle();
+    if (!o) return json({ erro: "Pedido não encontrado." }, 404);
+    if (o.api_pedido_id || ["cardapio", "mesa"].includes(o.canal)) return json({ erro: "Este pedido veio do cardápio ou de um app integrado e não pode ser editado aqui." }, 422);
+    if (o.status === "cancelado") return json({ erro: "Pedido cancelado não pode ser editado." }, 422);
+    original = o;
+    // fiado: se não coletou assinatura nova, vale a que já estava no pedido
+    if ((entrada as any).pagamento === "fiado" && !(entrada as any).assinatura && o.assinatura) (entrada as any).assinatura = o.assinatura;
+    (entrada as any).cupom = null; (entrada as any).agendado_para = o.agendado_para;
+  }
+
   const ids = [...new Set((entrada.itens ?? []).map((i) => i.produto_id).filter(Boolean))];
   const semIds = ["00000000-0000-0000-0000-000000000000"];
   const [lojaR, abertaR, bairrosR, prodR, grupR] = await Promise.all([
     db.from("loja").select("*").eq("id", 1).single(),
     db.rpc("loja_aberta_agora"),
     db.from("bairros").select("id,nome,taxa,distancia_km").eq("ativo", true),
-    db.from("produtos").select("id,nome,preco,preco_promocional,esgotado,ativo,dias_semana").in("id", ids.length ? ids : semIds),
+    db.from("produtos").select("id,nome,preco,preco_promocional,esgotado,ativo,dias_semana,so_local").in("id", ids.length ? ids : semIds),
     db.from("grupos_adicionais").select("id,produto_id,nome,minimo,maximo").in("produto_id", ids.length ? ids : semIds),
   ]);
   const erroLeitura = lojaR.error ?? abertaR.error ?? bairrosR.error ?? prodR.error ?? grupR.error;
@@ -105,7 +120,14 @@ Deno.serve(async (req) => {
     const { data: ok } = await db.rpc("loja_funciona_em", { p_quando: new Date(String(entrada.agendado_para)).toISOString() });
     agendaNoHorario = !!ok;
   }
-  const extras = { aberta: !!abertaR.data, bairros: bairrosR.data ?? [], balcao, cupom: null as Cupom | null, agendaNoHorario };
+  // cliente especial: taxa de entrega própria (cadastrada só no painel)
+  let taxaEspecial: number | null = null;
+  const telEsp = String(entrada.cliente_telefone ?? "").replace(/\D/g, "").slice(0, 20);
+  if (entrada.tipo === "entrega" && telEsp.length >= 10) {
+    const { data: esp } = await db.from("clientes_especiais").select("taxa_entrega").eq("telefone", telEsp).maybeSingle();
+    if (esp && esp.taxa_entrega != null) taxaEspecial = Number(esp.taxa_entrega);
+  }
+  const extras = { aberta: !!abertaR.data, bairros: bairrosR.data ?? [], balcao, cupom: null as Cupom | null, agendaNoHorario, taxaEspecial };
   let calc;
   try {
     calc = calcularPedido(entrada, lojaR.data, prodR.data ?? [], grupR.data ?? [], opcR.data ?? [], extras);
@@ -123,6 +145,24 @@ Deno.serve(async (req) => {
     if (e instanceof ErroPedido) return json({ erro: e.message }, 422);
     console.error(e);
     return json({ erro: "Erro ao conferir o pedido. Tente de novo." }, 500);
+  }
+
+  if (original) {
+    const r = calc.registro as Record<string, unknown>;
+    const mudouPagamento = r.pagamento !== original.pagamento;
+    const campos: Record<string, unknown> = {
+      cliente_nome: r.cliente_nome, cliente_telefone: r.cliente_telefone, tipo: r.tipo, endereco: r.endereco, mesa: r.mesa, bairro: r.bairro,
+      observacao: r.observacao, empresa: r.empresa, itens: r.itens, subtotal: r.subtotal, taxa_entrega: r.taxa_entrega, desconto: original.desconto ?? 0,
+      total: Math.max(0, Number(r.total) - Number(original.desconto ?? 0) + Number(r.desconto ?? 0)), total_app: r.total_app, id_externo: r.id_externo,
+      pagamento: r.pagamento, troco_para: r.troco_para, editado_em: new Date().toISOString(),
+      ...(r.pagamento === "fiado" ? { assinatura: r.assinatura } : {}),
+      // forma de pagamento mudou: volta para "a receber" (o que já estava pago continua pago se a forma é a mesma)
+      ...(mudouPagamento ? { pagamento_status: r.pagamento_status, fiado_pago_em: null, fiado_pago_como: null } : {}),
+    };
+    if (r.canal !== original.canal) campos.canal = r.canal;
+    const { data: atual, error: eUp } = await db.from("pedidos").update(campos).eq("id", original.id).select("id,numero").single();
+    if (eUp) { console.error(eUp); return json({ erro: "Não foi possível salvar a edição: " + eUp.message }, 500); }
+    return json({ id: atual.id, numero: atual.numero, editado: true });
   }
 
   const online = calc.registro.pagamento === "pix_online" || calc.registro.pagamento === "cartao_online";
