@@ -137,6 +137,43 @@ async function enviar(cfg: any, telefone: string, texto: string) {
   return d;
 }
 
+// ---------- Pix copia e cola (padrão BR Code do Banco Central, com o valor do pedido) ----------
+function pixCrc(t: string) {
+  let c = 0xffff;
+  for (let i = 0; i < t.length; i++) { c ^= t.charCodeAt(i) << 8; for (let k = 0; k < 8; k++) c = c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1; c &= 0xffff; }
+  return c.toString(16).toUpperCase().padStart(4, "0");
+}
+function cpfValido(d: string) {
+  if (!/^\d{11}$/.test(d) || /^(\d)\1+$/.test(d)) return false;
+  const dv = (n: number) => { let s = 0; for (let i = 0; i < n; i++) s += Number(d[i]) * (n + 1 - i); const r = (s * 10) % 11; return r === 10 ? 0 : r; };
+  return dv(9) === Number(d[9]) && dv(10) === Number(d[10]);
+}
+function chavePixNormal(ch: string) {
+  const c = String(ch || "").trim();
+  if (!c) return "";
+  if (c.includes("@")) return c.toLowerCase();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c)) return c.toLowerCase();
+  if (c.startsWith("+")) return "+" + c.replace(/\D/g, "");
+  const d = c.replace(/\D/g, "");
+  if (d.length === 14) return d;
+  if (d.length === 11 && cpfValido(d)) return d;
+  if (d.length === 10 || d.length === 11) return "+55" + d;
+  if (d.length === 12 || d.length === 13) return "+" + d;
+  return c;
+}
+const pixTexto = (t: string, max: number) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9 ]/g, "").trim().toUpperCase().slice(0, max);
+export function pixCopiaCola(p: any, loja: any) {
+  const chave = chavePixNormal(loja.chave_pix);
+  if (!chave) return null;
+  const campo = (id: string, v: string) => id + String(v.length).padStart(2, "0") + v;
+  const conta = campo("00", "br.gov.bcb.pix") + campo("01", chave);
+  const txid = ("MC" + p.numero + "D" + new Date(p.criado_em).toISOString().slice(5, 10).replace("-", "")).replace(/[^A-Za-z0-9]/g, "").slice(0, 25);
+  const corpo = campo("00", "01") + campo("26", conta) + campo("52", "0000") + campo("53", "986") + campo("54", Number(p.total || 0).toFixed(2))
+    + campo("58", "BR") + campo("59", pixTexto(loja.nome_pix || loja.nome, 25) || "LOJA") + campo("60", pixTexto(loja.cidade_pix || "Apucarana", 15))
+    + campo("62", campo("05", txid || "***")) + "6304";
+  return corpo + pixCrc(corpo);
+}
+
 async function ehAdmin(req: Request) {
   const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
   const { data } = await db.auth.getUser(token);
@@ -176,6 +213,28 @@ Deno.serve(async (req) => {
     } catch (err) { return json({ ...base, estado: "offline", erro: (err as Error).message }); }
   }
 
+  // Painel: manda o Pix (copia e cola + valor) no WhatsApp do cliente
+  if (e.pix_pedido_id) {
+    if (!(await ehAdmin(req))) return json({ erro: "Somente a loja." }, 403);
+    const { data: p } = await db.from("pedidos").select("*").eq("id", e.pix_pedido_id).single();
+    if (!p) return json({ erro: "Pedido não encontrado." }, 404);
+    if (!p.cliente_telefone) return json({ erro: "O pedido não tem o WhatsApp do cliente." }, 400);
+    const cc = pixCopiaCola(p, loja);
+    if (!cc) return json({ erro: "Cadastre a chave Pix da loja." }, 400);
+    const nome = String(p.cliente_nome || "").split(" ")[0];
+    const texto = `Olá, ${nome}! 😊 Pedido *#${p.numero}* na *${loja.nome}*.\nTotal: *${brl(p.total)}*\n\n💠 *Pague com Pix*: copie o código da próxima mensagem e cole no app do banco em *Pix copia e cola* (o valor já vem preenchido).${loja.nome_pix ? `\nRecebedor: ${loja.nome_pix}` : ""}\n\nDepois é só mandar o comprovante aqui. Obrigado!`;
+    const { data: reg } = await db.from("mensagens_whatsapp").insert({ pedido_id: p.id, status: "pix", telefone: p.cliente_telefone, texto }).select("id").maybeSingle();
+    try {
+      await enviar(cfg, p.cliente_telefone, texto);
+      await enviar(cfg, p.cliente_telefone, cc); // o código sozinho numa mensagem: fácil de copiar no celular
+      if (reg) await db.from("mensagens_whatsapp").update({ ok: true }).eq("id", reg.id);
+      return json({ ok: true });
+    } catch (err) {
+      if (reg) await db.from("mensagens_whatsapp").update({ ok: false, erro: (err as Error).message.slice(0, 300) }).eq("id", reg.id);
+      return json({ erro: (err as Error).message }, 502);
+    }
+  }
+
   // Teste pelo painel
   if (e.teste) {
     if (!(await ehAdmin(req))) return json({ erro: "Somente o dono da loja." }, 403);
@@ -209,7 +268,7 @@ Deno.serve(async (req) => {
   if (!loja?.whatsapp_auto) return json({ ignorado: "desligado" });
   const { data: p } = await db.from("pedidos").select("*").eq("id", e.pedido_id).single();
   if (!p || !p.cliente_telefone) return json({ ignorado: "sem telefone" });
-  if (["ifood", "aiqfome", "keeta", "99food"].includes(p.canal) || p.tipo === "mesa") return json({ ignorado: "canal" });
+  if (["ifood", "aiqfome", "keeta", "99food"].includes(p.canal) || p.tipo === "mesa" || p.tipo === "local") return json({ ignorado: "canal" });
   if (p.status !== e.status) return json({ ignorado: "status mudou de novo" });
   if (p.status === "pronto" && p.tipo === "entrega") return json({ ignorado: "pronto (entrega)" });
   const modelo = (loja.mensagens_auto || {})[p.status] ?? PADRAO[p.status];
