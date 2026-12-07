@@ -443,6 +443,21 @@ const textoAgenda = (ts) => { const d = new Date(ts); return `${DIAS[d.getDay()]
 // pedido agendado para daqui a mais de 1 hora: não toca a campainha ainda
 const agendadoLonge = (p) => p.agendado_para && new Date(p.agendado_para) - Date.now() > 3600000;
 
+// previsão de entrega/retirada: hora do pedido (ou do agendamento) + o tempo configurado na loja ("40–60 min")
+function previsao(p) {
+  if (!["entrega", "retirada"].includes(p.tipo)) return null;
+  const n = String((p.tipo === "entrega" ? loja.tempo_entrega : loja.tempo_retirada) || "").match(/\d+/g)?.map(Number);
+  if (!n?.length) return null;
+  const [a, b] = [Math.min(...n.slice(0, 2)), Math.max(...n.slice(0, 2))];
+  const base = new Date(p.agendado_para || p.criado_em).getTime();
+  const ini = new Date(base + (p.agendado_para ? 0 : a) * 60000), fim = new Date(base + (p.agendado_para ? 0 : b) * 60000);
+  const h = (d) => d.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" });
+  const texto = p.agendado_para || a === b ? h(fim) : `${h(ini)} – ${h(fim)}`;
+  // atrasado: ainda não ficou pronto (ou, na entrega, ainda não saiu) depois do horário previsto
+  const atrasado = (["novo", "preparo"].includes(p.status) || (p.status === "pronto" && p.tipo === "entrega")) && Date.now() > fim.getTime() + (p.agendado_para ? 15 * 60000 : 0);
+  return { texto, atrasado, rotulo: p.tipo === "entrega" ? "Entrega prevista" : "Retirada prevista" };
+}
+
 function cardPedido(p) {
   const proximo = {
     novo: ["preparo", "✓ Aceitar pedido"], preparo: ["pronto", "Pronto"],
@@ -456,6 +471,7 @@ function cardPedido(p) {
     <div class="linha"><b>${esc(p.cliente_nome)}</b>${p.cliente_telefone ? ` · ${esc(foneBonito(p.cliente_telefone))}` : ""}</div>
     ${p.empresa ? `<div class="linha">🏢 <b>${esc(p.empresa)}</b></div>` : ""}
     <div class="linha">${p.tipo === "entrega" ? `🛵 ${esc(p.endereco)}${p.bairro ? ` <b>· ${esc(p.bairro)}</b>` : ""}` : p.tipo === "mesa" ? `<b style="font-size:1.05rem">🍽️ MESA ${esc(p.mesa)}</b>` : p.tipo === "local" ? `<b>🍽️ Comer no local</b>` : "🏪 Retirada no local"}${p.editado_em ? ` <small class="muted">· editado ${hora(p.editado_em)}</small>` : ""}</div>
+    ${(() => { const pv = ["entregue", "cancelado"].includes(p.status) ? null : previsao(p); return pv ? `<div class="linha"><span class="badge-prev ${pv.atrasado ? "atrasado" : ""}">🕒 ${pv.rotulo}: <b>${pv.texto}</b>${pv.atrasado ? " · ATRASADO" : ""}</span></div>` : ""; })()}
     <ul>${(p.itens || []).map((it) => `<li><b>${it.quantidade}x</b> ${esc(it.nome)}
       ${(it.adicionais || []).map((a) => `<small>+ ${a.quantidade > 1 ? a.quantidade + "x " : ""}${esc(a.nome)}</small>`).join("")}
       ${it.observacao ? `<small>📝 ${esc(it.observacao)}</small>` : ""}${it.para ? `<small>👤 ${esc(it.para)}</small>` : ""}</li>`).join("")}</ul>
@@ -674,6 +690,7 @@ function cupomHtml(p, via = "") {
     ${p.canal && p.canal !== "cardapio" ? `<div class="canal">${esc(canal?.nome || p.canal)}${p.id_externo ? ` · Nº ${esc(p.id_externo)}` : ""}</div>` : ""}
     <div class="tipo">${tipo}</div>
     ${p.agendado_para ? `<div class="tipo">📅 AGENDADO<br>${textoAgenda(p.agendado_para).toUpperCase()}</div>` : ""}
+    ${(() => { const pv = previsao(p); return pv && !p.agendado_para ? `<div class="prev">🕒 ${pv.rotulo.toUpperCase()}<br><b>${pv.texto}</b></div>` : ""; })()}
 
     <div class="bloco">
       <div class="cli">${esc(p.cliente_nome)}</div>
@@ -773,6 +790,8 @@ function imprimir(p, { auto = false } = {}) {
     .data { text-align: center; font-size: .9em; }
     .canal { text-align: center; font-weight: 700; border: 2px solid #000; border-radius: 3px; margin: 1.5mm 6mm 0; padding: 1px; }
     .tipo { background: #000; color: #fff; text-align: center; font-weight: 900; font-size: 1.35em; padding: 1.5mm 0; margin: 2mm 0; border-radius: 2px; }
+    .prev { border: 2px solid #000; text-align: center; font-weight: 800; font-size: 1.05em; padding: 1.2mm 0; margin: 0 0 2mm; border-radius: 2px; }
+    .prev b { font-size: 1.3em; }
     .bloco { border-bottom: 1px dashed #000; padding-bottom: 2mm; margin-bottom: 2mm; }
     .cli { font-size: 1.2em; font-weight: 700; }
     .end { font-size: 1.15em; font-weight: 700; margin-top: 1mm; }
