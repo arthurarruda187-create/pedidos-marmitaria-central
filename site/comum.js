@@ -104,7 +104,7 @@ export function textoPedido(p, loja, linkAcompanhar) {
   const l = [];
   l.push(`*Pedido #${p.numero}* — ${loja?.nome ?? ""}${CANAIS[p.canal] && APPS_DELIVERY.includes(p.canal) ? ` (${CANAIS[p.canal].nome}${p.id_externo ? " nº " + p.id_externo : ""})` : ""}`);
   l.push(`Cliente: ${p.cliente_nome}${p.cliente_telefone ? " (" + foneBonito(p.cliente_telefone) + ")" : ""}`);
-  l.push(p.tipo === "entrega" ? `Entrega: ${p.endereco}${p.bairro ? " — " + p.bairro : ""}` : p.tipo === "mesa" ? `*Mesa ${p.mesa}*` : "Retirada no local");
+  l.push(p.tipo === "entrega" ? `Entrega: ${p.endereco}${p.bairro ? " — " + p.bairro : ""}` : p.tipo === "mesa" ? `*Mesa ${p.mesa}*` : p.tipo === "local" ? "*Comer no local*" : "Retirada no local");
   l.push("");
   for (const it of p.itens || []) {
     l.push(`${it.quantidade}x ${it.nome} — ${brl(it.total)}`);

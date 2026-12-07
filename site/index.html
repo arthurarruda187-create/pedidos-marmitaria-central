@@ -242,7 +242,7 @@ async function buscarDados() {
     sb.from("horarios").select("*"),
     sb.from("bairros").select("*").eq("ativo", true).order("nome"),
     sb.from("categorias").select("*").eq("ativa", true).order("ordem").order("nome"),
-    sb.from("produtos").select("*").eq("ativo", true).order("ordem").order("nome"),
+    sb.from("produtos").select("*").eq("ativo", true).eq("so_local", false).order("ordem").order("nome"),
     sb.from("grupos_adicionais").select("*").order("ordem"),
     sb.from("opcoes_adicionais").select("*").order("ordem").order("nome"),
   ]);

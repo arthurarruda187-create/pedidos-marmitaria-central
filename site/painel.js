@@ -281,6 +281,120 @@ async function carregarEntregadores() {
 
 const lojaUltimaFaixa = () => { const fx = [...(loja.faixas_km || [])].sort((a, b) => a.ate - b.ate); return fx.length ? num(fx[fx.length - 1].taxa) : num(loja.taxa_entrega); };
 
+// tipo do pedido para mostrar
+const rotuloTipo = (p) => p.tipo === "entrega" ? "🛵 Entrega" : p.tipo === "mesa" ? "🍽️ Mesa " + esc(p.mesa || "") : p.tipo === "local" ? "🍽️ Comer no local" : "🏪 Retirada";
+// pedido lançado na loja (balcão, telefone ou app digitado à mão) e não cancelado: pode editar
+const podeEditar = (p) => !!p && !p.api_pedido_id && !["cardapio", "mesa"].includes(p.canal || "cardapio") && p.status !== "cancelado" && p.status !== "aguardando_pagamento";
+
+// ----- Pix (QR Code "copia e cola" no padrão do Banco Central, com o valor do pedido) -----
+function pixCrc(t) {
+  let c = 0xffff;
+  for (let i = 0; i < t.length; i++) { c ^= t.charCodeAt(i) << 8; for (let k = 0; k < 8; k++) c = c & 0x8000 ? (c << 1) ^ 0x1021 : c << 1; c &= 0xffff; }
+  return c.toString(16).toUpperCase().padStart(4, "0");
+}
+function cpfValido(d) {
+  if (!/^\d{11}$/.test(d) || /^(\d)\1+$/.test(d)) return false;
+  const dv = (n) => { let s = 0; for (let i = 0; i < n; i++) s += Number(d[i]) * (n + 1 - i); const r = (s * 10) % 11; return r === 10 ? 0 : r; };
+  return dv(9) === Number(d[9]) && dv(10) === Number(d[10]);
+}
+function chavePixNormal(ch) {
+  const c = String(ch || "").trim();
+  if (!c) return "";
+  if (c.includes("@")) return c.toLowerCase();
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(c)) return c.toLowerCase();
+  if (c.startsWith("+")) return "+" + c.replace(/\D/g, "");
+  const d = c.replace(/\D/g, "");
+  if (d.length === 14) return d; // CNPJ
+  if (d.length === 11 && cpfValido(d)) return d; // CPF
+  if (d.length === 10 || d.length === 11) return "+55" + d; // celular
+  if (d.length === 12 || d.length === 13) return "+" + d;
+  return c;
+}
+const pixTexto = (t, max) => String(t || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9 ]/g, "").trim().toUpperCase().slice(0, max);
+function pixCopiaCola(p) {
+  const chave = chavePixNormal(loja.chave_pix);
+  if (!chave) return null;
+  const campo = (id, v) => id + String(v.length).padStart(2, "0") + v;
+  const conta = campo("00", "br.gov.bcb.pix") + campo("01", chave);
+  const txid = ("MC" + p.numero + "D" + new Date(p.criado_em).toISOString().slice(5, 10).replace("-", "")).replace(/[^A-Za-z0-9]/g, "").slice(0, 25);
+  const corpo = campo("00", "01") + campo("26", conta) + campo("52", "0000") + campo("53", "986") + campo("54", num(p.total).toFixed(2))
+    + campo("58", "BR") + campo("59", pixTexto(loja.nome_pix || loja.nome, 25) || "LOJA") + campo("60", pixTexto(loja.cidade_pix || "Apucarana", 15))
+    + campo("62", campo("05", txid || "***")) + "6304";
+  return corpo + pixCrc(corpo);
+}
+// manda o Pix pelo WhatsApp automático (Evolution/Z-API); se não der, abre o WhatsApp com a mensagem pronta
+async function enviarPixWhats(p, { silencioso = false } = {}) {
+  if (!p.cliente_telefone) { if (!silencioso) aviso("Este pedido não tem o WhatsApp do cliente.", "erro"); return false; }
+  try { await chamarWhats({ pix_pedido_id: p.id }); if (!silencioso) aviso(`Pix enviado no WhatsApp de ${p.cliente_nome.split(" ")[0]} ✓`, "ok"); return true; }
+  catch (e) {
+    if (silencioso) return false;
+    const cc = pixCopiaCola(p);
+    const msg = `Olá, ${p.cliente_nome.split(" ")[0]}! Pedido #${p.numero} — total *${brl(p.total)}*.\n\nPague com Pix (copia e cola):\n${cc || loja.chave_pix}\n\nDepois é só mandar o comprovante aqui. Obrigado!`;
+    aviso("WhatsApp automático não enviou (" + e.message + "). Abrindo o WhatsApp…", "info");
+    window.open(`https://wa.me/${foneWhats(p.cliente_telefone)}?text=${encodeURIComponent(msg)}`, "_blank");
+    return false;
+  }
+}
+async function mostrarPix(p, { enviar = false } = {}) {
+  if (!p) return;
+  if (!loja.chave_pix) return aviso("Cadastre a chave Pix da loja em Loja → Pagamentos.", "erro");
+  const cc = pixCopiaCola(p);
+  const m = abrirModal(`<h2 style="margin:0 0 .2rem">💠 Pix — pedido #${p.numero}</h2>
+    <p class="muted" style="margin:0 0 .6rem">${esc(p.cliente_nome)} · <b style="font-size:1.15rem;color:var(--texto)">${brl(p.total)}</b></p>
+    <div style="display:flex;justify-content:center"><div id="pixQr" style="width:260px;height:260px;display:grid;place-items:center" class="muted">gerando QR Code…</div></div>
+    <p class="muted" style="text-align:center;margin:.3rem 0 .6rem">O cliente aponta a câmera do app do banco. O valor já vem preenchido.</p>
+    <label class="rot">Pix copia e cola</label>
+    <div style="display:flex;gap:.4rem"><input class="campo" id="pixCc" readonly value="${esc(cc)}" style="font-size:.75rem"><button class="btn sec peq" id="pixCopiar">Copiar</button></div>
+    <div id="pixEnvio" class="muted" style="margin-top:.6rem"></div>
+    <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:.8rem">
+      ${p.cliente_telefone ? `<button class="btn sec" id="pixWhats">📲 Enviar no WhatsApp do cliente</button>` : ""}
+      ${p.pagamento_status !== "pago" ? `<button class="btn ok" id="pixPago">✓ Já pagou</button>` : `<span class="badge ok">✓ pago</span>`}
+    </div>`, 440);
+  carregarQr().then((qrcode) => {
+    const q = qrcode(0, "M"); q.addData(cc); q.make();
+    const el = $("#pixQr", m); if (el) el.innerHTML = q.createSvgTag({ cellSize: 5, margin: 2, scalable: true });
+    const svg = el?.querySelector("svg"); if (svg) { svg.style.width = "260px"; svg.style.height = "260px"; }
+  }).catch(() => { const el = $("#pixQr", m); if (el) el.textContent = "Não carregou o QR Code — use o copia e cola."; });
+  $("#pixCopiar", m).onclick = async () => { try { await navigator.clipboard.writeText(cc); aviso("Copiado ✓", "ok"); } catch { $("#pixCc", m).select(); document.execCommand("copy"); } };
+  const st = $("#pixEnvio", m);
+  const mandar = async (auto) => {
+    st.textContent = "Enviando no WhatsApp…";
+    const ok = await enviarPixWhats(p, { silencioso: auto });
+    st.innerHTML = ok ? `✓ Código Pix enviado no WhatsApp de <b>${esc(p.cliente_nome.split(" ")[0])}</b>` : auto ? `Não deu para enviar sozinho (WhatsApp automático desligado ou fora do ar). Use o botão abaixo.` : "";
+  };
+  $("#pixWhats", m)?.addEventListener("click", () => mandar(false));
+  $("#pixPago", m)?.addEventListener("click", async () => { if (await atualizarPedido(p.id, { pagamento_status: "pago" })) { aviso(`#${p.numero} pago ✓`, "ok"); m.remove(); } });
+  if (enviar && p.cliente_telefone) mandar(true);
+}
+
+// abre o pedido no "Lançar pedido" para corrigir itens, cliente, endereço ou pagamento
+async function editarPedido(p) {
+  if (!podeEditar(p)) return aviso("Este pedido não pode ser editado (veio do cardápio, da mesa ou de um app integrado, ou foi cancelado).", "erro");
+  const cd = await carregarCardapio();
+  const sem = (t) => String(t || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+  const faltou = [];
+  const itens = (p.itens || []).map((it) => {
+    const prod = cd.prods.find((x) => x.id === it.produto_id);
+    if (!prod) { faltou.push(it.nome); return null; }
+    const adicionais = (it.adicionais || []).map((a) => {
+      const o = cd.opcoes.find((x) => sem(x.nome) === sem(a.nome) && cd.grupos.some((g) => g.id === x.grupo_id && g.produto_id === it.produto_id && (!a.grupo || sem(g.nome) === sem(a.grupo))));
+      if (!o) { faltou.push(`${it.nome} + ${a.nome}`); return null; }
+      return { opcao_id: o.id, quantidade: a.quantidade || 1 };
+    }).filter(Boolean);
+    return { produto_id: it.produto_id, quantidade: it.quantidade, observacao: it.observacao || "", adicionais };
+  }).filter(Boolean);
+  const bairro = p.bairro ? cd.bairros.find((b) => sem(b.nome) === sem(p.bairro)) : null;
+  pdv.editando = { id: p.id, numero: p.numero, fiado: p.pagamento === "fiado" && !!p.assinatura, total: num(p.total) };
+  pdv.itens = itens; pdv.busca = ""; pdv.assinatura = null;
+  pdv.origem = APPS_DELIVERY.includes(p.canal) ? p.canal : "balcao";
+  pdv.tipo = p.tipo; pdv.pag = p.pagamento;
+  pdv.cliente = { nome: p.cliente_nome === "Balcão" ? "" : p.cliente_nome, tel: p.cliente_telefone || "", end: p.endereco || "", bairro_id: bairro?.id || null,
+    taxaManual: p.tipo === "entrega" ? String(num(p.taxa_entrega).toFixed(2)).replace(".", ",") : "", mesa: p.mesa || "", obs: p.observacao || "",
+    troco: p.troco_para ? String(p.troco_para) : "", ext: p.id_externo || "", totalApp: p.total_app != null ? String(p.total_app) : "" };
+  if (faltou.length) aviso("Não achei no cardápio (adicione de novo): " + faltou.join(", "), "info");
+  if (location.hash === "#pdv") telaPdv(); else location.hash = "pdv";
+}
+
 function seloCanal(p) {
   if (!p.canal || p.canal === "cardapio") return "";
   const c = CANAIS[p.canal] || { curto: p.canal, fundo: "#eee", texto: "#333" };
@@ -290,7 +404,7 @@ function seloCanal(p) {
 function badgePagamento(p) {
   if (p.pagamento === "fiado") return p.fiado_pago_em ? `<span class="badge ok">✓ Fiado recebido</span>` : `<span class="badge alerta">📝 FIADO</span>`;
   if (p.pagamento === "pago_app") return `<span class="badge ok">✓ PAGO NO APP</span>`;
-  if (p.pagamento === "caixa" && p.pagamento_status !== "pago") return `<span class="badge alerta">💰 paga no caixa</span>`;
+  if (p.pagamento === "caixa" && p.pagamento_status !== "pago") return p.tipo === "mesa" ? `<span class="badge alerta">💰 paga no caixa</span>` : `<span class="badge alerta">⏳ NÃO PAGOU AINDA</span>`;
   if (p.pagamento_status === "pago") return `<span class="badge ok">✓ PAGO · ${esc(NOMES_PAGAMENTO[p.pagamento])}</span>`;
   if (p.pagamento === "pix_entrega") return `<span class="badge roxo">💠 Pix a confirmar</span>`;
   if (p.pagamento_status === "na_entrega") return `<span class="badge">${esc(NOMES_PAGAMENTO[p.pagamento])}</span>`;
@@ -317,7 +431,7 @@ const agendadoLonge = (p) => p.agendado_para && new Date(p.agendado_para) - Date
 function cardPedido(p) {
   const proximo = {
     novo: ["preparo", "✓ Aceitar pedido"], preparo: ["pronto", "Pronto"],
-    pronto: p.tipo === "entrega" ? ["saiu", "🛵 Saiu para entrega"] : p.tipo === "mesa" ? ["entregue", "🍽️ Servido na mesa"] : ["entregue", "Retirado pelo cliente"],
+    pronto: p.tipo === "entrega" ? ["saiu", "🛵 Saiu para entrega"] : p.tipo === "mesa" ? ["entregue", "🍽️ Servido na mesa"] : p.tipo === "local" ? ["entregue", "🍽️ Servido"] : ["entregue", "Retirado pelo cliente"],
     saiu: ["entregue", "Entregue"],
   }[p.status];
   const ent = entregadores.find((e) => e.id === p.entregador_id);
@@ -326,7 +440,7 @@ function cardPedido(p) {
     ${p.agendado_para ? `<div class="linha"><span class="badge-agenda">📅 Agendado: ${textoAgenda(p.agendado_para)}</span></div>` : ""}
     <div class="linha"><b>${esc(p.cliente_nome)}</b>${p.cliente_telefone ? ` · ${esc(foneBonito(p.cliente_telefone))}` : ""}</div>
     ${p.empresa ? `<div class="linha">🏢 <b>${esc(p.empresa)}</b></div>` : ""}
-    <div class="linha">${p.tipo === "entrega" ? `🛵 ${esc(p.endereco)}${p.bairro ? ` <b>· ${esc(p.bairro)}</b>` : ""}` : p.tipo === "mesa" ? `<b style="font-size:1.05rem">🍽️ MESA ${esc(p.mesa)}</b>` : "🏪 Retirada no local"}</div>
+    <div class="linha">${p.tipo === "entrega" ? `🛵 ${esc(p.endereco)}${p.bairro ? ` <b>· ${esc(p.bairro)}</b>` : ""}` : p.tipo === "mesa" ? `<b style="font-size:1.05rem">🍽️ MESA ${esc(p.mesa)}</b>` : p.tipo === "local" ? `<b>🍽️ Comer no local</b>` : "🏪 Retirada no local"}${p.editado_em ? ` <small class="muted">· editado ${hora(p.editado_em)}</small>` : ""}</div>
     <ul>${(p.itens || []).map((it) => `<li><b>${it.quantidade}x</b> ${esc(it.nome)}
       ${(it.adicionais || []).map((a) => `<small>+ ${a.quantidade > 1 ? a.quantidade + "x " : ""}${esc(a.nome)}</small>`).join("")}
       ${it.observacao ? `<small>📝 ${esc(it.observacao)}</small>` : ""}${it.para ? `<small>👤 ${esc(it.para)}</small>` : ""}</li>`).join("")}</ul>
@@ -340,10 +454,11 @@ function cardPedido(p) {
       <option value="">— escolher entregador —</option>${entregadores.filter((e) => e.ativo || e.id === p.entregador_id).map((e) => `<option value="${e.id}" ${e.id === p.entregador_id ? "selected" : ""}>${esc(e.nome)}</option>`).join("")}</select></div>` : ""}
     <div class="acoes">
       ${proximo ? `<button class="btn ${p.status === "novo" ? "ok" : "escuro"} principal" data-acao="status" data-para="${proximo[0]}">${proximo[1]}</button>` : ""}
-      ${p.pagamento === "caixa" && p.pagamento_status !== "pago" ? `<button class="btn sec peq" data-acao="receber">💰 Receber</button>` : ""}
+      ${p.pagamento === "caixa" && p.pagamento_status !== "pago" ? `<button class="btn ${p.tipo === "mesa" ? "sec" : "ok"} peq" data-acao="receber">💰 Receber</button>` : ""}
       ${p.tipo === "mesa" && !p.mesa_fechada_em ? `<button class="btn sec peq" data-acao="contamesa">🧾 Conta da mesa</button>` : ""}
-      ${p.pagamento === "pix_entrega" && p.pagamento_status !== "pago" ? `<button class="btn sec peq" data-acao="enviarpix">💠 Enviar Pix</button><button class="btn sec peq" data-acao="pago">✓ Marcar pago</button>` : ""}
+      ${p.pagamento === "pix_entrega" && p.pagamento_status !== "pago" ? `<button class="btn sec peq" data-acao="qrpix">💠 QR Pix</button>${p.cliente_telefone ? `<button class="btn sec peq" data-acao="enviarpix">📲 Enviar Pix</button>` : ""}<button class="btn sec peq" data-acao="pago">✓ Marcar pago</button>` : ""}
       <button class="btn sec peq" data-acao="imprimir">🖨 Imprimir</button>
+      ${podeEditar(p) ? `<button class="btn sec peq" data-acao="editar">✏️ Editar</button>` : ""}
       ${(p.itens || []).some((it) => it.para) ? `<button class="btn sec peq" data-acao="etiquetas">🏷 Etiquetas</button>` : ""}
       ${p.cliente_telefone ? `<button class="btn sec peq" data-acao="whats">💬 Cliente</button>` : ""}
       ${ent?.telefone ? `<button class="btn sec peq" data-acao="whatsent">🛵 Entregador</button>` : ""}
@@ -351,11 +466,21 @@ function cardPedido(p) {
     </div></div>`;
 }
 
+let buscaPed = "";
+const casaBusca = (p, t) => {
+  if (!t) return true;
+  const sem = (x) => String(x || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  const tt = sem(t).trim(), dig = tt.replace(/\D/g, "");
+  if (/^#?\d{1,4}$/.test(tt)) return String(p.numero) === dig || sem(p.id_externo) === dig;
+  return sem(p.cliente_nome).includes(tt) || (dig.length >= 4 && String(p.cliente_telefone || "").includes(dig)) || sem(p.id_externo) === tt
+    || sem(p.endereco).includes(tt) || (p.itens || []).some((it) => sem(it.nome).includes(tt));
+};
 function telaPedidos() {
-  const lista = [...pedidos.values()].sort((a, b) => (a.agendado_para || a.criado_em).localeCompare(b.agendado_para || b.criado_em));
+  const focoBusca = document.activeElement?.id === "pedBusca" ? document.activeElement.selectionStart : null;
+  const lista = [...pedidos.values()].filter((p) => casaBusca(p, buscaPed)).sort((a, b) => (a.agendado_para || a.criado_em).localeCompare(b.agendado_para || b.criado_em));
   const de = (...st) => lista.filter((p) => st.includes(p.status));
   const ini = hoje0().toISOString();
-  const validos = lista.filter((p) => p.criado_em >= ini && !["cancelado", "aguardando_pagamento"].includes(p.status));
+  const validos = [...pedidos.values()].filter((p) => p.criado_em >= ini && !["cancelado", "aguardando_pagamento"].includes(p.status));
   const aguard = de("aguardando_pagamento");
   const fim = lista.filter((p) => ["entregue", "cancelado"].includes(p.status) && p.criado_em >= ini).reverse();
   const novos = de("novo"), preparo = de("preparo"), prontos = de("pronto", "saiu");
@@ -379,6 +504,9 @@ function telaPedidos() {
         <button class="badge chip-acao ${impAuto() ? "ok" : ""}" id="btnImpAuto" title="Impressão automática neste aparelho">🖨 ${impAuto() === "chegar" ? "auto: ao chegar" : impAuto() === "aceitar" ? "auto: ao aceitar" : "impressão"}</button>
         <button class="btn peq" onclick="location.hash='pdv'" id="novoBalcao">+ Lançar pedido</button>
       </div></div>
+    <div class="busca-ped"><input class="campo" id="pedBusca" placeholder="🔎 Pesquisar pedido: nº, nome, telefone, endereço ou produto" value="${esc(buscaPed)}" autocomplete="off">
+      ${buscaPed ? `<button class="btn sec peq" id="pedBuscaLimpa">× limpar</button><button class="btn sec peq" id="pedBuscaTodos">Procurar em todos os dias →</button>` : ""}</div>
+    ${buscaPed ? `<p class="muted" style="margin:.2rem 0 .6rem">Mostrando só os pedidos de hoje que combinam com "<b>${esc(buscaPed)}</b>".</p>` : ""}
     ${!somAtivo ? `<div class="aviso-som"><span>🔔 O som de novos pedidos está desligado.</span><button class="btn peq" id="ligaSom">Ligar campainha</button></div>` : ""}
     <div class="abas-col">${[["Novos", novos.length, "#dc2626"], ["Em preparo", preparo.length, "#d97706"], ["Prontos", prontos.length, "#16a34a"]]
       .map(([t, n, cor], i) => `<button data-col="${i}" class="${i === colMovel ? "ativo" : ""}"><i style="background:${cor}"></i>${t}<b>${n}</b></button>`).join("")}</div>
@@ -393,9 +521,9 @@ function telaPedidos() {
         <td><button class="btn ok peq" data-baixa="${p.id}">✓ Baixa feita</button></td></tr>`).join("")}</table></div>` : ""}
     <div class="caixa" style="margin-top:1rem"><h2>Finalizados hoje (${fim.length})</h2>
       ${fim.length ? `<table class="t"><tr><th>#</th><th>Hora</th><th>Cliente</th><th>Tipo</th><th>Situação</th><th class="num">Total</th><th></th></tr>${fim.map((p) =>
-        `<tr><td>#${p.numero}</td><td>${hora(p.criado_em)}</td><td>${esc(p.cliente_nome)}</td><td>${p.tipo === "entrega" ? "Entrega" : p.tipo === "mesa" ? "Mesa " + esc(p.mesa) : "Retirada"} ${seloCanal(p)}</td>
+        `<tr><td>#${p.numero}</td><td>${hora(p.criado_em)}</td><td>${esc(p.cliente_nome)}</td><td>${rotuloTipo(p)} ${seloCanal(p)}</td>
         <td>${p.status === "cancelado" ? `<span class="badge perigo">Cancelado</span>` : `<span class="badge ok">Entregue</span>`} ${p.status !== "cancelado" ? badgePagamento(p) : ""}</td>
-        <td class="num">${brl(p.total)}</td><td class="num"><button class="btn sec peq" data-reimprimir="${p.id}">🖨</button>${p.pagamento === "pix_entrega" && p.pagamento_status !== "pago" && p.status !== "cancelado" ? ` <button class="btn sec peq" data-pagofim="${p.id}">✓ pago</button>` : ""}${p.pagamento === "caixa" && p.pagamento_status !== "pago" && p.status !== "cancelado" ? ` <button class="btn ok peq" data-receberfim="${p.id}">💰 Receber</button>` : ""}</td></tr>`).join("")}</table>` : `<p class="vazio">Nenhum ainda</p>`}
+        <td class="num">${brl(p.total)}</td><td class="num" style="white-space:nowrap"><button class="btn sec peq" data-reimprimir="${p.id}">🖨</button>${podeEditar(p) ? ` <button class="btn sec peq" data-editarfim="${p.id}" title="Editar">✏️</button>` : ""}${p.pagamento === "pix_entrega" && p.pagamento_status !== "pago" && p.status !== "cancelado" ? ` <button class="btn sec peq" data-pagofim="${p.id}">✓ pago</button>` : ""}${p.pagamento === "caixa" && p.pagamento_status !== "pago" && p.status !== "cancelado" ? ` <button class="btn ok peq" data-receberfim="${p.id}">💰 Receber</button>` : ""}</td></tr>`).join("")}</table>` : `<p class="vazio">Nenhum ainda</p>`}
     </div>`;
   atualizarTempos();
   $("#ligaSom")?.addEventListener("click", () => ligarSom(true));
@@ -427,6 +555,13 @@ function telaPedidos() {
     pedidos.set(data.id, data); telaPedidos();
   });
   C().querySelectorAll("[data-receberfim]").forEach((b) => b.onclick = () => acao("receber", b.dataset.receberfim));
+  C().querySelectorAll("[data-editarfim]").forEach((b) => b.onclick = () => editarPedido(pedidos.get(b.dataset.editarfim)));
+  const ib = $("#pedBusca");
+  let tB; ib.oninput = () => { clearTimeout(tB); tB = setTimeout(() => { buscaPed = ib.value; telaPedidos(); }, 250); };
+  ib.onkeydown = (e) => { if (e.key === "Escape") { buscaPed = ""; telaPedidos(); } if (e.key === "Enter" && buscaPed && !lista.length) $("#pedBuscaTodos")?.click(); };
+  if (focoBusca != null) { ib.focus(); ib.setSelectionRange(focoBusca, focoBusca); }
+  $("#pedBuscaLimpa")?.addEventListener("click", () => { buscaPed = ""; telaPedidos(); });
+  $("#pedBuscaTodos")?.addEventListener("click", () => { histFiltro.busca = buscaPed; if (["hoje", "ontem"].includes(histFiltro.periodo)) histFiltro.periodo = "30"; location.hash = "historico"; });
 }
 
 async function atualizarPedido(id, campos) {
@@ -476,13 +611,13 @@ async function acao(tipo, id, para) {
   }
   if (tipo === "enviarpix") {
     if (!loja.chave_pix) return aviso("Cadastre a chave Pix em Loja.", "erro");
-    if (!p.cliente_telefone) return aviso("Este pedido não tem telefone do cliente.", "erro");
-    const msg = `Olá, ${p.cliente_nome.split(" ")[0]}! Pedido #${p.numero} — total *${brl(p.total)}*.\n\nPague com Pix:\nChave: *${loja.chave_pix}*${loja.nome_pix ? `\nNome: ${loja.nome_pix}` : ""}\nValor: *${brl(p.total)}*\n\nDepois é só mandar o comprovante aqui. Obrigado!`;
-    return window.open(`https://wa.me/${foneWhats(p.cliente_telefone)}?text=${encodeURIComponent(msg)}`, "_blank");
+    return enviarPixWhats(p);
   }
+  if (tipo === "qrpix") return mostrarPix(p);
+  if (tipo === "editar") return editarPedido(p);
   if (tipo === "pago") return atualizarPedido(id, { pagamento_status: "pago" });
   if (tipo === "contamesa") return abrirContaMesa(p.mesa);
-  if (tipo === "receber") { // mesa: cliente pagou no caixa → grava a forma real
+  if (tipo === "receber") { // mesa / balcão "não pagou ainda": cliente pagou → grava a forma real
     const p = pedidos.get(id); if (!p) return;
     const forma = await new Promise((ok) => {
       const f = abrirModal(`<h2 style="margin:0 0 .3rem">💰 Receber — #${p.numero}</h2><p class="muted" style="margin:0 0 .8rem">${p.mesa ? "Mesa " + esc(p.mesa) + " · " : ""}<b>${brl(p.total)}</b><br>Como o cliente pagou?</p>
@@ -510,7 +645,7 @@ function cupomHtml(p, via = "") {
   const ent = entregadores.find((x) => x.id === p.entregador_id);
   const canal = CANAIS[p.canal];
   const dt = new Date(p.criado_em);
-  const tipo = p.tipo === "entrega" ? "🛵 ENTREGA" : p.tipo === "mesa" ? `🍽️ MESA ${esc(p.mesa || "")}` : "🏪 RETIRADA";
+  const tipo = p.tipo === "entrega" ? "🛵 ENTREGA" : p.tipo === "mesa" ? `🍽️ MESA ${esc(p.mesa || "")}` : p.tipo === "local" ? "🍽️ COMER NO LOCAL" : "🏪 RETIRADA";
   const pago = p.pagamento_status === "pago" || p.pagamento === "pago_app";
   const troco = p.pagamento === "dinheiro" && p.troco_para ? num(p.troco_para) - num(p.total) : null;
   const ln = (a, b, cls = "") => `<div class="ln ${cls}"><span>${a}</span><span>${b}</span></div>`;
@@ -856,15 +991,17 @@ async function telaPdv() {
   function desenharCarrinho() {
     const app = ehApp(), sub = subtotal(), tx = taxa(), tot = total();
     const formasPag = app ? [["pago_app", "✓ Pago no app"], ["cartao_entrega", "💳 Cartão"], ["dinheiro", "💵 Dinheiro"]]
-      : [["cartao_entrega", "💳 Cartão"], ["pix_entrega", "💠 Pix"], ["dinheiro", "💵 Dinheiro"], ...(especialPdv()?.permite_fiado === false ? [] : [["fiado", "📝 Fiado"]])];
+      : [["cartao_entrega", "💳 Cartão"], ["pix_entrega", "💠 Pix"], ["dinheiro", "💵 Dinheiro"], ...(especialPdv()?.permite_fiado === false ? [] : [["fiado", "📝 Fiado"]]), ["caixa", "⏳ Não pagou"]];
     const ce = especialPdv(), devendo = fiadoDe(pdv.cliente.tel);
     if (!formasPag.some(([v]) => v === pdv.pag)) pdv.pag = formasPag[0][0];
-    const tipos = [["retirada", "🏪 Retirada"], ["entrega", "🛵 Entrega"], ...(app ? [] : [["mesa", "🍽️ Mesa"]])];
+    const tipos = [["retirada", "🏪 Retirada"], ["entrega", "🛵 Entrega"], ...(app ? [] : [["local", "🍽️ Comer no local"], ["mesa", "🪑 Mesa"]])];
     if (!tipos.some(([v]) => v === pdv.tipo)) pdv.tipo = "retirada";
     const n = pdv.itens.reduce((s, i) => s + i.quantidade, 0);
     const troco = pdv.pag === "dinheiro" && pdv.cliente.troco ? Number(String(pdv.cliente.troco).replace(",", ".")) - tot : null;
+    const ed = pdv.editando;
     $("#pCarrinho").innerHTML = `
-      <div class="cab-carrinho"><h2>Pedido ${n ? `<span class="badge">${n} ${n === 1 ? "item" : "itens"}</span>` : ""}</h2><button class="btn sec peq fechar-movel" id="pFecharMovel">Voltar aos produtos</button></div>
+      ${ed ? `<div class="editando-pdv">✏️ Editando o pedido <b>#${ed.numero}</b> <button class="link" id="pCancelaEdicao">cancelar edição</button></div>` : ""}
+      <div class="cab-carrinho"><h2>${ed ? "Pedido #" + ed.numero : "Pedido"} ${n ? `<span class="badge">${n} ${n === 1 ? "item" : "itens"}</span>` : ""}</h2><button class="btn sec peq fechar-movel" id="pFecharMovel">Voltar aos produtos</button></div>
       <div class="chips origem">${["balcao", ...APPS_DELIVERY].map((o) => `<button data-origem="${o}" class="${pdv.origem === o ? "ativo" : ""}"
         style="${pdv.origem === o ? `background:${CANAIS[o].fundo};color:${CANAIS[o].texto};border-color:${CANAIS[o].fundo}` : ""}">${CANAIS[o].curto}</button>`).join("")}</div>
       ${app ? `<div class="grade2"><div><label class="rot">Nº no ${CANAIS[pdv.origem].curto}</label><input class="campo" data-f="ext" value="${esc(pdv.cliente.ext || "")}" placeholder="ex.: 4821"></div>
@@ -878,7 +1015,7 @@ async function telaPdv() {
       <div id="pSugCli"></div>
       ${ce ? `<div class="especial-pdv">⭐ <b>Cliente especial</b>${ce.taxa_entrega != null ? ` · entrega <b>${brl(ce.taxa_entrega)}</b>` : ""}${devendo ? ` · deve <b>${brl(devendo)}</b> no fiado` : ""}${ce.obs ? `<br><small>${esc(ce.obs)}</small>` : ""}</div>`
         : devendo ? `<div class="especial-pdv">📝 Deve <b>${brl(devendo)}</b> no fiado</div>` : ""}
-      <div class="seg tres">${tipos.map(([v, t]) => `<button data-tipo="${v}" class="${pdv.tipo === v ? "ativo" : ""}">${t}</button>`).join("")}</div>
+      <div class="seg ${tipos.length === 4 ? "quatro" : "tres"}">${tipos.map(([v, t]) => `<button data-tipo="${v}" class="${pdv.tipo === v ? "ativo" : ""}">${t}</button>`).join("")}</div>
       ${pdv.tipo === "mesa" ? `<label class="rot">Número da mesa</label><input class="campo curto" data-f="mesa" inputmode="numeric" value="${esc(pdv.cliente.mesa || "")}">` : ""}
       ${pdv.tipo === "entrega" ? `<label class="rot">Endereço</label><div class="auto"><input class="campo" data-f="end" id="pEnd" autocomplete="off" value="${esc(pdv.cliente.end || "")}" placeholder="digite a rua → escolha → número">
           <div id="pRuaLista" class="lista-bairros"></div></div>
@@ -886,7 +1023,10 @@ async function telaPdv() {
           <div id="pBairroLista" class="lista-bairros"></div>` : ""}` : ""}
       <label class="rot">Pagamento</label>
       <div class="seg">${formasPag.map(([v, t]) => `<button data-pag="${v}" class="${pdv.pag === v ? "ativo" : ""}">${t}</button>`).join("")}</div>
-      ${pdv.pag === "fiado" ? `<div class="fiado-pdv">${pdv.assinatura ? `<img src="${pdv.assinatura}" alt="Assinatura"><button class="btn sec peq" id="pAssinar">✍ Assinar de novo</button>`
+      ${pdv.pag === "caixa" ? `<p class="muted" style="margin:.3rem 0 0">O pedido fica marcado <b>⏳ não pagou ainda</b>. Quando o cliente pagar, clique em <b>💰 Receber</b> no pedido.</p>` : ""}
+      ${pdv.pag === "pix_entrega" ? `<p class="muted" style="margin:.3rem 0 0">Ao lançar, aparece o <b>QR Code do Pix</b> com o valor${pdv.cliente.tel ? " e o código vai sozinho no WhatsApp do cliente" : ""}.</p>` : ""}
+      ${pdv.pag === "fiado" && ed?.fiado && !pdv.assinatura ? `<div class="fiado-pdv"><p class="muted" style="margin:0 0 .4rem">✓ Vale a assinatura que o cliente já fez neste pedido.</p><button class="btn sec peq" id="pAssinar">✍ Assinar de novo</button></div>` : ""}
+      ${pdv.pag === "fiado" && !(ed?.fiado && !pdv.assinatura) ? `<div class="fiado-pdv">${pdv.assinatura ? `<img src="${pdv.assinatura}" alt="Assinatura"><button class="btn sec peq" id="pAssinar">✍ Assinar de novo</button>`
         : `<p class="muted" style="margin:0 0 .4rem">O cliente assina na tela (dedo ou mouse). Precisa do WhatsApp e do nome.</p><button class="btn peq" id="pAssinar">✍ Coletar assinatura</button>`}</div>` : ""}
       ${pdv.pag === "dinheiro" ? `<label class="rot">Troco para</label><div class="troco"><input class="campo curto" data-f="troco" data-redesenha inputmode="decimal" value="${esc(pdv.cliente.troco || "")}">
         ${[20, 50, 100, 200].filter((v) => v > tot).slice(0, 3).map((v) => `<button class="btn sec peq" data-troco="${v}">${v}</button>`).join("")}<button class="btn sec peq" data-troco="">sem troco</button></div>
@@ -899,9 +1039,9 @@ async function telaPdv() {
         <div class="total"><span>Total</span><span id="pTotalV">${brl(tot)}${app && pdv.cliente.totalApp ? " <small class='muted'>(app)</small>" : ""}</span></div>
       </div>
       <div class="erro" id="pErro"></div>
-      <button class="btn bloco ok grande" id="pFinalizar" ${pdv.itens.length ? "" : "disabled"}>Lançar pedido · ${brl(tot)}</button>
+      <button class="btn bloco ok grande" id="pFinalizar" ${pdv.itens.length ? "" : "disabled"}>${ed ? "Salvar alterações" : "Lançar pedido"} · ${brl(tot)}</button>
       <div class="rodape-pdv"><label class="check" style="margin:0"><input type="checkbox" id="pImp" ${impAoLancar() ? "checked" : ""}> 🖨 imprimir ao lançar</label>
-        ${pdv.itens.length || pdv.cliente.nome || pdv.cliente.tel ? `<button class="link" id="pLimpar">Limpar tudo</button>` : ""}</div>`;
+        ${!ed && (pdv.itens.length || pdv.cliente.nome || pdv.cliente.tel) ? `<button class="link" id="pLimpar">Limpar tudo</button>` : ""}</div>`;
     $("#pBarra").innerHTML = `<span>🧾 Ver pedido${n ? ` (${n})` : ""}</span><span>${brl(tot)}</span>`;
     $("#pBarra").classList.toggle("oculto", !n);
     sugerirCliente();
@@ -966,6 +1106,7 @@ async function telaPdv() {
 
   function adicionar(id) {
     const p = cd.prods.find((x) => x.id === id); if (!p || p.esgotado) return;
+    if (precoEfetivo(p) <= 0 && !cd.grupos.some((g) => g.produto_id === p.id)) return aviso(`"${p.nome}" ainda está sem preço. Defina o preço em Cardápio → ✏️ ${p.nome}.`, "erro");
     const gs = cd.grupos.filter((g) => g.produto_id === p.id);
     const feito = () => { desenharCarrinho(); desenharProdutos(); const b = C().querySelector(`[data-p="${id}"]`); b?.classList.add("pulo"); };
     if (!gs.length) { const ex = pdv.itens.find((i) => i.produto_id === p.id && !i.adicionais.length && !i.observacao); if (ex) ex.quantidade++; else pdv.itens.push({ produto_id: p.id, quantidade: 1, adicionais: [], observacao: "" }); feito(); return; }
@@ -985,32 +1126,42 @@ async function telaPdv() {
       const ce = especialPdv(), dev = fiadoDe(tel);
       if (ce?.limite_fiado != null && dev + total() > num(ce.limite_fiado) + 0.001
         && !(await confirmar("Passa do limite do fiado", `${esc(pdv.cliente.nome)} já deve ${brl(dev)}. Com este pedido fica ${brl(dev + total())} (limite ${brl(ce.limite_fiado)}).`, { botao: "Lançar assim mesmo", cancelar: "Voltar" }))) return;
-      if (!pdv.assinatura) { pdv.assinatura = await pedirAssinatura(pdv.cliente.nome, total()); desenharCarrinho(); if (!pdv.assinatura) return; }
+      if (!pdv.assinatura && !pdv.editando?.fiado) { pdv.assinatura = await pedirAssinatura(pdv.cliente.nome, total()); desenharCarrinho(); if (!pdv.assinatura) return; }
     }
     if (app && !pdv.cliente.ext && !(await confirmar("Lançar sem o número do pedido?", `Com o número do ${CANAIS[pdv.origem].curto} fica fácil achar o pedido depois e o sistema impede lançar duas vezes.`, { botao: "Lançar assim mesmo", cancelar: "Voltar" }))) return;
-    btn.disabled = true; btn.textContent = "Lançando…";
-    const corpo = { canal: "balcao", cliente_nome: pdv.cliente.nome || "Balcão", cliente_telefone: pdv.cliente.tel || "", tipo: pdv.tipo, mesa: pdv.cliente.mesa || "",
+    const editando = pdv.editando;
+    btn.disabled = true; btn.textContent = editando ? "Salvando…" : "Lançando…";
+    const corpo = { ...(editando ? { editar_id: editando.id } : {}), canal: "balcao", cliente_nome: pdv.cliente.nome || "Balcão", cliente_telefone: pdv.cliente.tel || "", tipo: pdv.tipo, mesa: pdv.cliente.mesa || "",
       endereco: pdv.cliente.end || "", bairro_id: pdv.cliente.bairro_id || null, pagamento: pdv.pag, troco_para: pdv.cliente.troco ? String(pdv.cliente.troco).replace(",", ".") : null,
       observacao: pdv.cliente.obs || "", itens: pdv.itens, origem: pdv.origem, id_externo: pdv.cliente.ext || "", total_app: app ? (pdv.cliente.totalApp || null) : null,
       taxa_manual: pdv.tipo === "entrega" && taxaManual() != null ? taxaManual() : null,
-      ...(pdv.pag === "fiado" ? { assinatura: pdv.assinatura } : {}) };
+      ...(pdv.pag === "fiado" && pdv.assinatura ? { assinatura: pdv.assinatura } : {}) };
     try {
       const { data: { session } } = await sb.auth.getSession();
       const r = await fetch(`${SUPABASE_URL}/functions/v1/criar-pedido`, { method: "POST",
         headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify(corpo) });
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.erro || "Erro ao lançar o pedido.");
-      pdv.itens = []; pdv.cliente = {}; pdv.busca = ""; pdv.assinatura = null; if (pdv.tipo === "mesa") pdv.tipo = "retirada";
+      pdv.itens = []; pdv.cliente = {}; pdv.busca = ""; pdv.assinatura = null; pdv.editando = null; if (["mesa", "local"].includes(pdv.tipo)) pdv.tipo = "retirada";
+      if (pdv.origem !== "balcao") { pdv.origem = "balcao"; pdv.pag = "cartao_entrega"; }
       if (corpo.pagamento === "fiado") carregarEspeciais(true);
       $("#pBusca").value = ""; desenharCarrinho(); desenharProdutos(); $("#pBusca").focus();
       document.body.classList.remove("pdv-carrinho-aberto");
-      carregarPedidos().then(() => {
-        const novo = pedidos.get(res.id);
+      const buscarPedido = async () => { await carregarPedidos(); let p = pedidos.get(res.id);
+        if (!p) { const { data } = await sb.from("pedidos").select("*").eq("id", res.id).maybeSingle(); p = data; } return p; };
+      buscarPedido().then((novo) => {
+        if (editando) {
+          pdv.pag = "cartao_entrega"; if (aba === "pdv") location.hash = "pedidos";
+          avisoAcao(`Pedido #${res.numero} atualizado ✓`, novo ? "🖨 Imprimir de novo" : null, () => imprimir(novo));
+          if (novo?.pagamento === "pix_entrega" && novo.pagamento_status !== "pago" && Math.abs(num(novo.total) - editando.total) > 0.009) mostrarPix(novo, { enviar: true });
+          return;
+        }
         if (novo && impAoLancar()) imprimir(novo);
-        avisoAcao(`Pedido #${res.numero} lançado ✓`, novo && !impAoLancar() ? "🖨 Imprimir" : null, () => imprimir(pedidos.get(res.id)));
+        avisoAcao(`Pedido #${res.numero} lançado ✓`, novo && !impAoLancar() ? "🖨 Imprimir" : null, () => imprimir(novo));
+        if (novo && corpo.pagamento === "pix_entrega") mostrarPix(novo, { enviar: true });
       });
       carregarIndiceClientes(true);
-    } catch (e) { $("#pErro").textContent = e.message; btn.disabled = false; btn.textContent = "Lançar pedido"; }
+    } catch (e) { $("#pErro").textContent = e.message; btn.disabled = false; btn.textContent = editando ? "Salvar alterações" : "Lançar pedido"; }
   }
 
   // eventos (delegados: a tela não é redesenhada a cada tecla)
@@ -1021,7 +1172,7 @@ async function telaPdv() {
     if (t.dataset.cat !== undefined) { pdv.cat = t.dataset.cat; pdv.busca = ""; $("#pBusca").value = ""; return desenharProdutos(); }
     if (t.dataset.tipo) { pdv.tipo = t.dataset.tipo; return desenharCarrinho(); }
     if (t.dataset.pag) { pdv.pag = t.dataset.pag; return desenharCarrinho(); }
-    if (t.dataset.origem) { pdv.origem = t.dataset.origem; pdv.pag = APPS_DELIVERY.includes(pdv.origem) ? "pago_app" : "cartao_entrega"; return desenharCarrinho(); }
+    if (t.dataset.origem) { if (pdv.editando && (pdv.origem === "balcao") !== (t.dataset.origem === "balcao")) return aviso("Na edição não dá para trocar entre balcão e app.", "erro"); pdv.origem = t.dataset.origem; pdv.pag = APPS_DELIVERY.includes(pdv.origem) ? "pago_app" : "cartao_entrega"; return desenharCarrinho(); }
     if (t.dataset.menos !== undefined) { const i = pdv.itens[t.dataset.menos]; if (--i.quantidade <= 0) pdv.itens.splice(t.dataset.menos, 1); desenharCarrinho(); return desenharProdutos(); }
     if (t.dataset.mais !== undefined) { pdv.itens[t.dataset.mais].quantidade++; desenharCarrinho(); return desenharProdutos(); }
     if (t.dataset.troco !== undefined) { pdv.cliente.troco = t.dataset.troco; return desenharCarrinho(); }
@@ -1036,6 +1187,7 @@ async function telaPdv() {
     if (t.id === "pTaxaAuto") { pdv.cliente.taxaManual = ""; return desenharCarrinho(); }
     if (t.id === "pAssinar") { pedirAssinatura(pdv.cliente.nome, total()).then((a) => { if (a) pdv.assinatura = a; desenharCarrinho(); }); return; }
     if (t.id === "pLimpar") { pdv.itens = []; pdv.cliente = {}; pdv.assinatura = null; desenharCarrinho(); return desenharProdutos(); }
+    if (t.id === "pCancelaEdicao") { pdv.editando = null; pdv.itens = []; pdv.cliente = {}; pdv.assinatura = null; pdv.origem = "balcao"; pdv.tipo = "retirada"; pdv.pag = "cartao_entrega"; desenharCarrinho(); desenharProdutos(); location.hash = "pedidos"; return; }
     if (t.id === "pBuscaLimpa") { pdv.busca = ""; $("#pBusca").value = ""; $("#pBusca").focus(); return desenharProdutos(); }
     if (t.id === "pBarra") return document.body.classList.add("pdv-carrinho-aberto");
     if (t.id === "pFecharMovel") return document.body.classList.remove("pdv-carrinho-aberto");
@@ -2006,6 +2158,7 @@ async function editarProduto(cd, id, categoriaId) {
       <label class="check"><input type="checkbox" id="pDest" ${p.destaque ? "checked" : ""}>⭐ Destaque</label>
       <label class="check"><input type="checkbox" id="pSug" ${p.sugerir ? "checked" : ""}>➕ Sugerir na sacola ("Peça também")</label>
       <label class="check"><input type="checkbox" id="pEsg" ${p.esgotado ? "checked" : ""}>Esgotado</label>
+      <label class="check" title="Não aparece no cardápio online, só no Lançar pedido"><input type="checkbox" id="pLocal" ${p.so_local ? "checked" : ""}>🍽️ Só no balcão (comer no local)</label>
     </div>
     <label class="rot">📅 Dias em que aparece <span class="muted">(cardápio do dia — nenhum marcado = todos os dias)</span></label>
     <div class="dias-prod" id="pDias">${DIAS.map((d, i) => `<label class="chip-dia"><input type="checkbox" value="${i}" ${(p.dias_semana || []).includes(i) ? "checked" : ""}>${d.slice(0, 3)}</label>`).join("")}</div>
@@ -2067,7 +2220,7 @@ async function editarProduto(cd, id, categoriaId) {
       const arq = $("#pFoto", m).files[0];
       if (arq) foto_url = await enviarFoto(arq, "produtos");
       let r = await sb.from("produtos").upsert({ id: p.id, categoria_id: $("#pCat", m).value, nome, descricao: $("#pDesc", m).value.trim(), preco, preco_promocional: promo,
-        foto_url, ordem: Number($("#pOrdem", m).value) || 0, ativo: $("#pAtivo", m).checked, esgotado: $("#pEsg", m).checked, destaque: $("#pDest", m).checked, sugerir: $("#pSug", m).checked,
+        foto_url, ordem: Number($("#pOrdem", m).value) || 0, ativo: $("#pAtivo", m).checked, esgotado: $("#pEsg", m).checked, destaque: $("#pDest", m).checked, sugerir: $("#pSug", m).checked, so_local: $("#pLocal", m).checked,
         dias_semana: (() => { const d = [...m.querySelectorAll("#pDias input:checked")].map((i) => Number(i.value)); return d.length && d.length < 7 ? d : null; })() });
       if (r.error) throw r.error;
       const gIds = gs.map((g) => g.id);
@@ -2923,13 +3076,14 @@ async function telaHistorico() {
     $("#hLista").innerHTML = vis.length ? `<table class="t"><tr><th>#</th><th>Data</th><th>Cliente</th><th>Tipo</th><th>Situação</th><th class="num">Total</th><th></th></tr>${vis.map((p) => `
       <tr class="clicavel" data-ver="${p.id}"><td><b>#${p.numero}</b></td><td style="white-space:nowrap">${dataBR(p.criado_em)} ${hora(p.criado_em)}</td>
         <td>${esc(p.cliente_nome)}${p.cliente_telefone ? `<br><small class="muted">${esc(foneBonito(p.cliente_telefone))}</small>` : ""}</td>
-        <td>${p.tipo === "entrega" ? "🛵 Entrega" : p.tipo === "mesa" ? "🍽️ Mesa " + esc(p.mesa || "") : "🏪 Retirada"} ${seloCanal(p)}</td>
+        <td>${rotuloTipo(p)} ${seloCanal(p)}</td>
         <td><span class="badge ${p.status === "cancelado" ? "perigo" : p.status === "entregue" ? "ok" : "alerta"}">${esc(NOMES_STATUS[p.status] || p.status)}</span></td>
         <td class="num">${brl(p.total)}</td>
-        <td class="num" style="white-space:nowrap"><button class="btn sec peq" data-imp="${p.id}" title="Imprimir de novo">🖨</button></td></tr>`).join("")}</table>`
+        <td class="num" style="white-space:nowrap"><button class="btn sec peq" data-imp="${p.id}" title="Imprimir de novo">🖨</button>${podeEditar(p) ? ` <button class="btn sec peq" data-hed="${p.id}" title="Editar">✏️</button>` : ""}</td></tr>`).join("")}</table>`
       : `<p class="vazio">Nenhum pedido nesse filtro.</p>`;
     C().querySelectorAll("[data-ver]").forEach((tr) => tr.onclick = (e) => { if (!e.target.closest("button")) verHistoricoPedido(lista.find((p) => p.id === tr.dataset.ver)); });
     C().querySelectorAll("[data-imp]").forEach((b) => b.onclick = () => imprimir(lista.find((p) => p.id === b.dataset.imp)));
+    C().querySelectorAll("[data-hed]").forEach((b) => b.onclick = () => editarPedido(lista.find((p) => p.id === b.dataset.hed)));
   };
   const carregar = async () => {
     $("#hLista").innerHTML = `<p class="muted">Carregando…</p>`;
@@ -2962,9 +3116,13 @@ async function verHistoricoPedido(p) {
     </div>
     <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin-top:1rem">
       <button class="btn" id="hvImp">🖨 Imprimir de novo</button>
+      ${podeEditar(p) ? `<button class="btn sec" id="hvEd">✏️ Editar pedido</button>` : ""}
+      ${p.pagamento === "pix_entrega" && p.pagamento_status !== "pago" && p.status !== "cancelado" ? `<button class="btn sec" id="hvPix">💠 QR Pix</button>` : ""}
       ${p.cliente_telefone ? `<a class="btn sec" target="_blank" rel="noopener" href="https://wa.me/${foneWhats(p.cliente_telefone)}">💬 WhatsApp do cliente</a>` : ""}
     </div>`, 820);
   $("#hvImp", m).onclick = () => imprimir(p);
+  $("#hvEd", m)?.addEventListener("click", () => { m.remove(); editarPedido(p); });
+  $("#hvPix", m)?.addEventListener("click", () => mostrarPix(p));
   const [ev, msgs, ent] = await Promise.all([
     sb.from("pedido_eventos").select("status,em").eq("pedido_id", p.id).order("em"),
     sb.from("mensagens_whatsapp").select("status,ok,erro,criado_em").eq("pedido_id", p.id).order("criado_em"),
