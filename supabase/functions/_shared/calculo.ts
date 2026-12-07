@@ -38,7 +38,7 @@ export type EntradaItem = {
   adicionais?: { opcao_id: string; quantidade: number }[];
 };
 
-export type Pagamento = "pix_online" | "cartao_online" | "dinheiro" | "cartao_entrega" | "pix_entrega" | "pago_app";
+export type Pagamento = "pix_online" | "cartao_online" | "dinheiro" | "cartao_entrega" | "pix_entrega" | "pago_app" | "fiado" | "caixa";
 export const APPS = ["ifood", "aiqfome", "keeta", "99food"] as const;
 export type App = typeof APPS[number];
 
@@ -46,7 +46,7 @@ export type EntradaPedido = {
   cliente_nome: string;
   cliente_telefone?: string;
   cliente_email?: string;
-  tipo: "entrega" | "retirada" | "mesa";
+  tipo: "entrega" | "retirada" | "mesa" | "local";
   mesa?: string;
   endereco?: string;
   bairro_id?: string;
@@ -62,6 +62,8 @@ export type EntradaPedido = {
   total_app?: number | string | null; // valor que o app cobrou do cliente
   agendado_para?: string | null;      // pedido agendado (data e hora)
   empresa?: string;                   // pedido para empresa
+  taxa_manual?: number | string | null; // PDV: taxa de entrega digitada pela loja (vazio = automática)
+  assinatura?: string;                // fiado: assinatura do cliente (imagem PNG em data URL)
   itens: EntradaItem[];
 };
 
@@ -72,6 +74,7 @@ export type Extras = {
   balcao?: boolean;         // pedido lançado pela loja (PDV)
   agora?: Date;             // relógio (para testes)
   agendaNoHorario?: boolean; // loja_funciona_em(agendado_para)
+  taxaEspecial?: number | null; // cliente especial: taxa de entrega própria (só a loja vê/configura)
 };
 
 export type ItemCalculado = {
@@ -161,7 +164,8 @@ export function calcularPedido(
   if (balcao && telefone && telefone.length < 10) throw new ErroPedido("Telefone incompleto (use DDD + número).");
 
   const mesaPedido = entrada.tipo === "mesa";
-  if (entrada.tipo !== "entrega" && entrada.tipo !== "retirada" && !mesaPedido) throw new ErroPedido("Escolha entrega ou retirada.");
+  if (entrada.tipo === "local" && !balcao) throw new ErroPedido("Escolha entrega ou retirada.");
+  if (entrada.tipo !== "entrega" && entrada.tipo !== "retirada" && entrada.tipo !== "local" && !mesaPedido) throw new ErroPedido("Escolha entrega ou retirada.");
   const mesa = mesaPedido ? texto(entrada.mesa, 10) : "";
   if (mesaPedido && !mesa) throw new ErroPedido("Informe o número da mesa.");
   if (mesaPedido && !balcao && !loja.aceita_mesa) throw new ErroPedido("A loja não está aceitando pedidos na mesa.");
@@ -174,14 +178,17 @@ export function calcularPedido(
   let bairro: Bairro | null = null;
   if (entrada.tipo === "entrega" && extras.bairros.length) {
     bairro = extras.bairros.find((b) => b.id === entrada.bairro_id) ?? null;
-    if (!bairro && !(loja.modo_taxa === "mapa" && !balcao)) throw new ErroPedido("Escolha o seu bairro."); // no modo mapa vale o ponto
+    const temTaxaManual = balcao && entrada.taxa_manual != null && String(entrada.taxa_manual).trim() !== "";
+    if (!bairro && !temTaxaManual && !(loja.modo_taxa === "mapa" && !balcao)) throw new ErroPedido("Escolha o seu bairro."); // no modo mapa vale o ponto
   }
 
   const origem = balcao && entrada.origem && (APPS as readonly string[]).includes(entrada.origem) ? entrada.origem as App : null;
   const pagamentosPermitidos: Record<string, boolean> = origem
     ? { pago_app: true, dinheiro: true, cartao_entrega: true }
-    : balcao || mesaPedido
-    ? { dinheiro: true, cartao_entrega: true, pix_entrega: true }
+    : balcao
+    ? { dinheiro: true, cartao_entrega: true, pix_entrega: true, fiado: true, caixa: true } // caixa = "não pagou ainda"
+    : mesaPedido
+    ? { caixa: true, dinheiro: true, cartao_entrega: true, pix_entrega: true }
     : {
       pix_online: loja.aceita_pix_online,
       cartao_online: loja.aceita_cartao_online,
@@ -190,6 +197,15 @@ export function calcularPedido(
       pix_entrega: !!loja.aceita_pix_entrega,
     };
   if (!pagamentosPermitidos[entrada.pagamento]) throw new ErroPedido("Forma de pagamento indisponível.");
+  let assinatura: string | null = null;
+  if (entrada.pagamento === "fiado") {
+    if (telefone.length < 10) throw new ErroPedido("Para fiado, informe o telefone do cliente (é por ele que a conta é controlada).");
+    if (nome === "Balcão") throw new ErroPedido("Para fiado, informe o nome do cliente.");
+    const a = typeof entrada.assinatura === "string" ? entrada.assinatura : "";
+    if (!/^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]+$/.test(a) || a.length < 200) throw new ErroPedido("Falta a assinatura do cliente para o fiado.");
+    if (a.length > 300000) throw new ErroPedido("Assinatura muito grande. Limpe e assine de novo.");
+    assinatura = a;
+  }
 
   if (!Array.isArray(entrada.itens) || entrada.itens.length === 0) throw new ErroPedido("O carrinho está vazio.");
   if (entrada.itens.length > 50) throw new ErroPedido("Pedido com itens demais.");
@@ -209,7 +225,7 @@ export function calcularPedido(
 
   for (const it of entrada.itens) {
     const p = prodPorId.get(it.produto_id);
-    if (!p || !p.ativo) throw new ErroPedido("Um item do carrinho não existe mais. Atualize a página.");
+    if (!p || !p.ativo || (!balcao && (p as any).so_local)) throw new ErroPedido("Um item do carrinho não existe mais. Atualize a página.");
     if (p.esgotado) throw new ErroPedido(`"${p.nome}" está esgotado.`);
     if (!balcao && p.dias_semana?.length && !p.dias_semana.includes(diaPedido)) {
       throw new ErroPedido(`"${p.nome}" não está no cardápio de ${NOMES_DIA[diaPedido]}.`);
@@ -260,7 +276,14 @@ export function calcularPedido(
       && Math.abs(la) <= 90 && Math.abs(ln) <= 180 && !(la === 0 && ln === 0);
     if (temPonto && loja.lat != null && loja.lng != null) ponto = { lat: la, lng: ln, km: Math.round(kmLinhaReta(Number(loja.lat), Number(loja.lng), la, ln) * 100) / 100 };
   }
-  if (entrada.tipo === "entrega" && loja.modo_taxa === "mapa" && !balcao) {
+  const tm = entrada.taxa_manual;
+  const manual = balcao && entrada.tipo === "entrega" && tm != null && String(tm).trim() !== "" && Number.isFinite(Number(String(tm).replace(",", "."))) && Number(String(tm).replace(",", ".")) >= 0
+    ? Number(String(tm).replace(",", ".")) : null;
+  if (manual != null && manual > 1000) throw new ErroPedido("Taxa de entrega muito alta.");
+  const especial = manual == null && entrada.tipo === "entrega" && extras.taxaEspecial != null && Number.isFinite(Number(extras.taxaEspecial)) && Number(extras.taxaEspecial) >= 0;
+  if (manual != null) {
+    taxaC = centavos(manual);
+  } else if (entrada.tipo === "entrega" && loja.modo_taxa === "mapa" && !balcao && !especial) {
     // igual ao aiqfome: a taxa sai da distância em linha reta até o ponto que o cliente marcou no mapa
     if (!ponto) throw new ErroPedido("Marque no mapa o local da entrega.");
     const t = taxaPorFaixa(ponto.km, loja.faixas_km ?? []);
@@ -269,6 +292,8 @@ export function calcularPedido(
       throw new ErroPedido(`Esse local fica a ${ponto.km.toFixed(1).replace(".", ",")} km da loja — entregamos até ${String(max).replace(".", ",")} km.`);
     }
     taxaC = centavos(t);
+  } else if (especial) {
+    taxaC = centavos(Number(extras.taxaEspecial));
   } else if (entrada.tipo === "entrega") {
     let t = bairro ? taxaDoBairro(loja, bairro) : Number(loja.taxa_entrega);
     if (t == null) {
@@ -334,7 +359,8 @@ export function calcularPedido(
       troco_para: troco,
       canal: origem ?? (balcao ? "balcao" : mesaPedido ? "mesa" : "cardapio"),
       status: online ? "aguardando_pagamento" : balcao ? "preparo" : "novo",
-      pagamento_status: online ? "pendente" : entrada.pagamento === "pago_app" ? "pago" : "na_entrega",
+      pagamento_status: online || entrada.pagamento === "fiado" ? "pendente" : entrada.pagamento === "pago_app" ? "pago" : "na_entrega",
+      assinatura,
     },
     email: texto(entrada.cliente_email, 120),
   };
