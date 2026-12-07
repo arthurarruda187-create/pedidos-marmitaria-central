@@ -252,14 +252,25 @@ async function statusDoApp(p: any, status: string, extra: Record<string, unknown
   if (error) throw new Error(error.message);
 }
 
-async function criarPedido(cfg: Cfg, apiId: string) {
+// historico: pedido antigo que não tinha entrado (recuperação) — entra já com o status final, na data original, sem aceitar no app
+async function criarPedido(cfg: Cfg, apiId: string, historico?: { status: string }) {
   if (await pedidoDoApp(cfg, apiId)) return; // já existe
   const caminho = cfg.plataforma === "ifood" ? `/order/v1.0/orders/${apiId}` : `/v1/orders/${apiId}`;
   const { dados } = await chamar(cfg, "GET", caminho);
-  const reg = cfg.plataforma === "ifood" ? converterIfood(dados) : converterOD(dados, cfg.plataforma);
+  const reg: Record<string, unknown> = cfg.plataforma === "ifood" ? converterIfood(dados) : converterOD(dados, cfg.plataforma);
+  if (historico) {
+    Object.assign(reg, { status: historico.status, api_sincronizado: historico.status });
+    const quando = dados?.createdAt ?? dados?.created_at;
+    if (quando && !isNaN(new Date(quando).getTime())) reg.criado_em = new Date(quando).toISOString();
+  }
   const { data: novo, error } = await db.from("pedidos").insert(reg).select("*").single();
-  if (error) { if (error.code === "23505") return; throw new Error("Não consegui gravar o pedido: " + error.message); }
-  await log(cfg.plataforma, "pedido novo", true, `#${novo.numero} (${reg.id_externo ?? apiId})`, novo.id);
+  if (error) {
+    // duplicado: só é "tudo certo" se o pedido realmente já está gravado (senão avisa, nunca some em silêncio)
+    if (error.code === "23505" && (await pedidoDoApp(cfg, String(reg.api_pedido_id ?? apiId)))) return;
+    throw new Error("Não consegui gravar o pedido: " + error.message);
+  }
+  await log(cfg.plataforma, historico ? "pedido recuperado" : "pedido novo", true, `#${novo.numero} (${reg.id_externo ?? apiId})`, novo.id);
+  if (historico) return;
   if (cfg.confirmar_auto) {
     try {
       await confirmarNoApp(cfg, novo);
@@ -330,13 +341,50 @@ async function repescar(cfg: Cfg) {
   for (const id of ids) {
     const { data: tent } = await db.from("integracao_log").select("em").eq("plataforma", cfg.plataforma).eq("acao", "repescagem").like("detalhe", `${id}%`).gte("em", desde).order("id", { ascending: false }).limit(15);
     if ((tent?.length ?? 0) >= 15 || (tent?.[0] && Date.now() - new Date(tent[0].em).getTime() < 110000)) continue;
-    try { await criarPedido(cfg, id); await log(cfg.plataforma, "repescagem", true, `${id}: pedido buscado de novo e lançado`); }
+    try {
+      await criarPedido(cfg, id);
+      const ok = !!(await pedidoDoApp(cfg, id));
+      await log(cfg.plataforma, "repescagem", ok, ok ? `${id}: pedido buscado de novo e lançado` : `${id}: o app respondeu, mas o pedido não foi gravado`);
+    }
     catch (err) { await log(cfg.plataforma, "repescagem", false, `${id}: ${(err as Error).message}`); }
   }
 }
 
+// Recuperação: pedido avisado nos últimos 7 dias, com o último aviso há mais de 1 h, que nunca entrou
+// (ex.: os que foram barrados pela trava do número repetido). Entra com o status final, na data original.
+// Roda no máximo a cada 20 min; cada pedido é tentado até 5 vezes.
+async function recuperarAntigos(cfg: Cfg) {
+  const { data: ult } = await db.from("integracao_log").select("em").eq("plataforma", cfg.plataforma).eq("acao", "recuperação").order("id", { ascending: false }).limit(1).maybeSingle();
+  if (ult && Date.now() - new Date(ult.em).getTime() < 20 * 60000) return;
+  const desde = new Date(Date.now() - 7 * 86400000).toISOString(), limite = Date.now() - 3600000;
+  const { data: avisos } = await db.from("integracao_log").select("em,detalhe").eq("plataforma", cfg.plataforma).eq("acao", "aviso recebido").gte("em", desde).order("id").limit(2000);
+  const ultimo = new Map<string, { em: string; tipo: string }>();
+  for (const a of avisos ?? []) {
+    const tipo = String(a.detalhe ?? "").match(/tipo: (\w+)/)?.[1] ?? "";
+    for (const id of String(a.detalhe ?? "").match(/pedidos: ([\w,-]+)/)?.[1]?.split(",") ?? []) if (/^\d{12,}$/.test(id) && !/000$/.test(id)) ultimo.set(id, { em: a.em, tipo });
+  }
+  const candidatos = [...ultimo].filter(([, v]) => new Date(v.em).getTime() < limite);
+  if (!candidatos.length) return;
+  const { data: ja } = await db.from("pedidos").select("api_pedido_id").eq("canal", cfg.plataforma).in("api_pedido_id", candidatos.map(([id]) => id));
+  const tem = new Set((ja ?? []).map((r) => r.api_pedido_id));
+  const faltam = candidatos.filter(([id]) => !tem.has(id));
+  if (!faltam.length) return;
+  let ok = 0, falha = 0;
+  for (const [id, v] of faltam.slice(0, 40)) {
+    const { count } = await db.from("integracao_log").select("id", { count: "exact", head: true }).eq("plataforma", cfg.plataforma).eq("acao", "recuperar pedido").like("detalhe", `${id}%`);
+    if ((count ?? 0) >= 5) continue;
+    const status = /cancel/i.test(v.tipo) ? "cancelado" : "entregue";
+    try { await criarPedido(cfg, id, { status }); ok++; }
+    catch (e) { falha++; await log(cfg.plataforma, "recuperar pedido", false, `${id}: ${(e as Error).message}`); }
+  }
+  await log(cfg.plataforma, "recuperação", falha === 0, `${ok} pedido(s) antigo(s) recuperado(s)${falha ? `, ${falha} com erro` : ""}`);
+}
+
 async function sincronizar(cfg: Cfg) {
-  if (cfg.plataforma === "99food") await repescar(cfg).catch((e) => log("99food", "repescagem", false, (e as Error).message));
+  if (cfg.plataforma === "99food") {
+    await repescar(cfg).catch((e) => log("99food", "repescagem", false, (e as Error).message));
+    await recuperarAntigos(cfg).catch((e) => log("99food", "recuperação", false, (e as Error).message));
+  }
   let evs: Evento[];
   try { evs = await buscarEventos(cfg); }
   catch (e) {
