@@ -732,14 +732,27 @@ function quadroImpressao(larguraMm = 80) {
   document.getElementById("frameImp")?.remove();
   const fr = document.createElement("iframe");
   fr.id = "frameImp"; fr.setAttribute("aria-hidden", "true");
-  fr.style.cssText = `position:fixed;left:-10000px;top:0;width:${larguraMm}mm;height:300mm;border:0;visibility:visible`;
+  fr.style.cssText = `position:fixed;left:-10000px;top:0;width:${larguraMm}mm;height:300mm;border:0;visibility:visible`; // a altura do papel é medida pelo conteúdo (ajustarPapel)
   document.body.appendChild(fr);
   return fr.contentWindow;
+}
+// Tamanho do papel = tamanho exato do cupom (largura da bobina x altura do conteúdo).
+// Sem isso o Chrome usa 297 mm de altura (folha A4) e o pedido comprido sai cortado/dividido no final.
+function ajustarPapel(w) {
+  try {
+    const d = w.document, papel = Number(confImp().papel) || 80, pxMm = 25.4 / 96;
+    const partes = [...d.querySelectorAll(".cupom, .et")];
+    const alturaPx = partes.length > 1 ? Math.max(...partes.map((el) => el.getBoundingClientRect().height)) : d.body.scrollHeight;
+    const alturaMm = Math.ceil(alturaPx * pxMm + 4 + 6); // + margens (2 mm em cima e embaixo) + folga para o corte
+    const st = d.createElement("style");
+    st.textContent = `@page { size: ${papel}mm ${Math.max(alturaMm, 60)}mm; margin: 2mm; }`;
+    d.head.appendChild(st);
+  } catch { /* se não der para medir, fica o tamanho padrão */ }
 }
 function mandarParaImpressora(w) {
   const imgs = [...w.document.images];
   Promise.race([Promise.all(imgs.map((i) => i.complete ? 0 : new Promise((ok) => { i.onload = i.onerror = ok; }))), new Promise((ok) => setTimeout(ok, 2500))])
-    .then(() => setTimeout(() => { try { w.focus(); w.print(); } catch (e) { aviso("Não foi possível imprimir: " + e.message, "erro"); } }, 150));
+    .then(() => setTimeout(() => { try { ajustarPapel(w); w.focus(); w.print(); } catch (e) { aviso("Não foi possível imprimir: " + e.message, "erro"); } }, 150));
 }
 // Etiquetas: uma por marmita, com o nome de quem vai comer (pedido para empresas)
 function imprimirEtiquetas(p) {
