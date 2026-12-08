@@ -672,7 +672,9 @@ async function acao(tipo, id, para) {
 }
 
 // ----- cupom impresso (impressora térmica 80 mm ou 58 mm) -----
-const confImp = () => { try { return { papel: localStorage.getItem("impPapel") || "80", vias: Number(localStorage.getItem("impVias") || 1) }; } catch { return { papel: "80", vias: 1 }; } };
+const confImp = () => { try { return { papel: localStorage.getItem("impPapel") || "80", vias: Number(localStorage.getItem("impVias") || 1), recuo: localStorage.getItem("impRecuo") ?? "6" }; } catch { return { papel: "80", vias: 1, recuo: "6" }; } };
+// largura que o texto ocupa no papel: a térmica não imprime até a borda, então deixa uma folga à direita (ajustável)
+const areaUtil = () => { const { papel, recuo } = confImp(); return (papel === "58" ? 52 : 74) - (Number(recuo) || 0); };
 function cupomHtml(p, via = "") {
   const ent = entregadores.find((x) => x.id === p.entregador_id);
   const canal = CANAIS[p.canal];
@@ -757,7 +759,7 @@ function mandarParaImpressora(w) {
 // Etiquetas: uma por marmita, com o nome de quem vai comer (pedido para empresas)
 function imprimirEtiquetas(p) {
   const { papel } = confImp();
-  const larg = papel === "58" ? 48 : 72;
+  const larg = areaUtil();
   const etiquetas = (p.itens || []).flatMap((it) => Array.from({ length: it.quantidade }, () => it));
   const w = quadroImpressao(papel);
   w.document.open();
@@ -786,7 +788,7 @@ function imprimir(p, { auto = false } = {}) {
   if (!p) return;
   marcarImpresso(p.id);
   const { papel, vias } = confImp();
-  const larg = papel === "58" ? 48 : 72; // área útil em mm
+  const larg = areaUtil(); // área útil em mm
   const w = quadroImpressao(papel);
   w.document.open();
   const nomesVia = vias > 1 ? ["VIA DA COZINHA", p.tipo === "entrega" ? "VIA DO ENTREGADOR" : "VIA DO CAIXA", "3ª VIA"] : [""];
@@ -912,10 +914,12 @@ async function configurarImpAuto() {
     { nome: "modo", rotulo: "Imprimir sozinho", tipo: "select", valor: impAuto(), opcoes: [["", "Desligada"], ["chegar", "Assim que o pedido chegar"], ["aceitar", "Quando eu aceitar o pedido"]],
       dica: "Para sair direto na impressora (sem a tela de imprimir), abra o painel pelo atalho \"Painel - impressão direta\" e deixe a térmica como impressora padrão do Windows." },
     { nome: "papel", rotulo: "Largura do papel", tipo: "select", valor: confImp().papel, opcoes: [["80", "80 mm (mais comum)"], ["58", "58 mm (bobina pequena)"]] },
-    { nome: "vias", rotulo: "Quantas vias", tipo: "select", valor: String(confImp().vias), opcoes: [["1", "1 via"], ["2", "2 vias (cozinha + entregador/caixa)"]] }],
+    { nome: "vias", rotulo: "Quantas vias", tipo: "select", valor: String(confImp().vias), opcoes: [["1", "1 via"], ["2", "2 vias (cozinha + entregador/caixa)"]] },
+    { nome: "recuo", rotulo: "Folga na direita (se cortar o número da direita, aumente)", tipo: "select", valor: confImp().recuo,
+      opcoes: [["0", "Nenhuma"], ["2", "Pequena (2 mm)"], ["4", "Média (4 mm)"], ["6", "Normal (6 mm)"], ["8", "Grande (8 mm)"], ["10", "Bem grande (10 mm)"], ["14", "Máxima (14 mm)"]] }],
     botao: "Salvar", extra: "teste" });
   if (!r) return;
-  try { localStorage.setItem("impAuto", r.modo); localStorage.setItem("impPapel", r.papel); localStorage.setItem("impVias", r.vias); } catch {}
+  try { localStorage.setItem("impAuto", r.modo); localStorage.setItem("impPapel", r.papel); localStorage.setItem("impVias", r.vias); localStorage.setItem("impRecuo", r.recuo); } catch {}
   if (r.modo) [...pedidos.values()].forEach((p) => marcarImpresso(p.id)); // não reimprime os que já estão na tela
   aviso("Impressão configurada", "ok");
   const ex = [...pedidos.values()].sort((a, b) => b.criado_em.localeCompare(a.criado_em))[0];
@@ -1855,7 +1859,7 @@ async function dadosFechamento(diaStr) {
 const pagoEntregador = (x, trabalhou) => (trabalhou ? x.fixo : 0) + x.taxas + x.n * x.porEnt;
 
 function imprimirFechamento(D, { trabalharam, contado = null } = {}) {
-  const { papel } = confImp(), larg = papel === "58" ? 48 : 72;
+  const { papel } = confImp(), larg = areaUtil();
   const ln = (a, b, cls = "") => `<div class="ln ${cls}"><span>${a}</span><span>${b}</span></div>`;
   const ord = ["dinheiro", "cartao_entrega", "pix_entrega", "pix_online", "cartao_online", "pago_app", "fiado"];
   const pags = Object.entries(D.porPag).sort((a, b) => ord.indexOf(a[0]) - ord.indexOf(b[0]));
@@ -2061,7 +2065,7 @@ async function telaEntregadores() {
   C().querySelectorAll("[data-imp]").forEach((b) => b.onclick = () => {
     const g = grupoDe(b), r = resumo(g.ps);
     const w = quadroImpressao(confImp().papel); w.document.open();
-    const larg = confImp().papel === "58" ? 48 : 72;
+    const larg = areaUtil();
     w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Entregas ${esc(g.e.nome)}</title><style>@page{margin:2mm}body{width:${larg}mm;margin:0;font:12px/1.35 Arial,sans-serif}
       h1{font-size:16px;margin:0;text-align:center}.c{text-align:center}.ln{display:flex;justify-content:space-between;border-bottom:1px dotted #888;padding:1mm 0}.tot{font-weight:900;font-size:14px;border-top:2px solid #000;margin-top:2mm;padding-top:1mm}</style></head>
       <body><h1>ENTREGAS — ${esc(g.e.nome.toUpperCase())}</h1><div class="c">${esc(rotulo)}</div><br>
@@ -2688,7 +2692,7 @@ function itensDaMesa(peds) {
   return [...m.values()];
 }
 function imprimirContaMesa(c, { forma = null } = {}) {
-  const { papel } = confImp(), larg = papel === "58" ? 48 : 72;
+  const { papel } = confImp(), larg = areaUtil();
   const ln = (a, b, cls = "") => `<div class="ln ${cls}"><span>${a}</span><span>${b}</span></div>`;
   const taxas = c.peds.reduce((s, p) => s + num(p.taxa_entrega), 0), desc = c.peds.reduce((s, p) => s + num(p.desconto), 0);
   const agora = new Date();
