@@ -508,7 +508,18 @@ Deno.serve(async (req) => {
       // o aviso é da nossa loja? (o app_id é o começo do client_id; a loja é o resto do client_id ou o merchant_id)
       const [appId, ...resto] = String(cfg.client_id ?? "").split("_");
       const daLoja = !!b.app_id && String(b.app_id) === appId && (!b.app_shop_id || [resto.join("_"), String(cfg.merchant_id ?? "")].includes(String(b.app_shop_id)));
-      await log(webhookDe, "aviso recebido", ids.length > 0, `tipo: ${tipo || "?"}; pedidos: ${[...new Set(ids)].join(",") || "nenhum"}${daLoja ? "" : `; loja não confere (app ${b.app_id ?? "?"} / loja ${b.app_shop_id ?? "?"})`}; formato: ${estrutura(b)}`);
+      if (!ids.length) {
+        // aviso sem pedido (ex.: shopStatus = a loja abriu/fechou no app): é informativo, não é erro. Registra uma vez só.
+        const d = b.data ?? {};
+        const aberta = /open|online|^1$/i.test(String(d.store_status ?? d.biz_status ?? ""));
+        const texto = /shop|store/i.test(tipo)
+          ? `Situação da loja no app: ${d.store_status ?? d.biz_status ?? "?"}${aberta ? " (aberta)" : ""}${d.store_unavailable_reason ? ` · motivo: ${d.store_unavailable_reason}` : ""}`
+          : `Aviso sem pedido (tipo ${tipo || "?"})`;
+        const { data: ult } = await db.from("integracao_log").select("em,detalhe").eq("plataforma", webhookDe).eq("acao", "aviso da loja").order("id", { ascending: false }).limit(1).maybeSingle();
+        if (!ult || ult.detalhe !== texto || Date.now() - new Date(ult.em).getTime() > 10 * 60000) await log(webhookDe, "aviso da loja", true, texto);
+        return json({ ok: true }, 200);
+      }
+      await log(webhookDe, "aviso recebido", true, `tipo: ${tipo || "?"}; pedidos: ${[...new Set(ids)].join(",")}${daLoja ? "" : `; loja não confere (app ${b.app_id ?? "?"} / loja ${b.app_shop_id ?? "?"})`}; formato: ${estrutura(b)}`);
       const codigo = codigoNativo(tipo);
       for (const id of [...new Set(ids)]) {
         if (id.length > 40 || !/^[\w-]+$/.test(id)) continue;
