@@ -731,9 +731,11 @@ function cupomHtml(p, via = "") {
 // Impressão sempre por um quadro escondido: não abre aba nem janela.
 // Com o atalho "Painel (impressão direta)" (Chrome/Edge com --kiosk-printing) sai direto na impressora, sem tela nenhuma.
 function quadroImpressao(larguraMm = 80) {
-  document.getElementById("frameImp")?.remove();
+  // cada impressão tem o seu quadro; os antigos saem depois de 1 minuto (apagar na hora podia cortar a impressão anterior)
+  document.querySelectorAll("iframe.frame-imp").forEach((f) => { if (Date.now() - Number(f.dataset.criado) > 60000) f.remove(); });
+  document.getElementById("frameImp")?.removeAttribute("id");
   const fr = document.createElement("iframe");
-  fr.id = "frameImp"; fr.setAttribute("aria-hidden", "true");
+  fr.id = "frameImp"; fr.className = "frame-imp"; fr.dataset.criado = String(Date.now()); fr.setAttribute("aria-hidden", "true");
   fr.style.cssText = `position:fixed;left:-10000px;top:0;width:${larguraMm}mm;height:300mm;border:0;visibility:visible`; // a altura do papel é medida pelo conteúdo (ajustarPapel)
   document.body.appendChild(fr);
   return fr.contentWindow;
@@ -882,7 +884,7 @@ function marcarImpresso(id) {
 }
 let filaImp = [], imprimindo = false;
 // pedido que chegou agora (cardápio, mesa, app) — com o aceite automático ele já entra "Em preparo"
-const chegouAgora = (p) => p.canal !== "balcao" && (p.status === "novo" || (loja?.aceitar_auto && p.status === "preparo"));
+const chegouAgora = (p) => p.canal !== "balcao" && (p.status === "novo" || (p.status === "preparo" && (loja?.aceitar_auto || !!p.api_pedido_id)));
 let avisados = null;
 function avisarChegadas() {
   const recentes = [...pedidos.values()].filter((p) => chegouAgora(p) && Date.now() - new Date(p.criado_em) < 15 * 60000);
@@ -890,17 +892,27 @@ function avisarChegadas() {
   const novos = recentes.filter((p) => !avisados.has(p.id));
   if (!novos.length) return;
   novos.forEach((p) => avisados.add(p.id));
-  if (!loja?.aceitar_auto) return; // sem aceite automático, a campainha dos "Novos" já toca
+  // sem aceite automático da loja, a campainha dos "Novos" já toca — aqui só avisa os de app que já entraram aceitos
+  const avisar = loja?.aceitar_auto ? novos : novos.filter((p) => p.status !== "novo");
+  if (!avisar.length) return;
   bip(); setTimeout(bip, 1200);
-  for (const p of novos) aviso(`🔔 Pedido #${p.numero} chegou${p.mesa ? " · Mesa " + p.mesa : ""} — já foi para o preparo`, "ok");
+  for (const p of avisar) aviso(`🔔 Pedido #${p.numero} chegou${p.mesa ? " · Mesa " + p.mesa : ""} — já foi para o preparo`, "ok");
+}
+// Pedido que deve sair sozinho na impressora.
+// Pedido de app (iFood, 99Food, aiqfome) com aceite automático da integração já entra "Em preparo" mesmo sem o aceite
+// automático da loja ligado — antes esses passavam batido quando o aviso de "novo" não chegava a tempo.
+function deveImprimirSozinho(p, modo) {
+  if (p.canal === "balcao" || !["novo", "preparo"].includes(p.status)) return false;
+  const aceitoSozinho = p.status === "preparo" && (loja?.aceitar_auto || !!p.api_pedido_id);
+  return modo === "chegar" ? (p.status === "novo" || aceitoSozinho) : modo === "aceitar" ? aceitoSozinho : false;
 }
 function autoImprimir() {
   avisarChegadas();
   const modo = impAuto();
-  if (modo !== "chegar" && !(modo === "aceitar" && loja?.aceitar_auto)) return;
+  if (!modo) return;
   const ja = impressos(), limite = Date.now() - 30 * 60000;
   for (const p of pedidos.values())
-    if (chegouAgora(p) && !ja.has(p.id) && new Date(p.criado_em) > limite && !filaImp.includes(p.id)) filaImp.push(p.id);
+    if (deveImprimirSozinho(p, modo) && !ja.has(p.id) && new Date(p.criado_em) > limite && !filaImp.includes(p.id)) filaImp.push(p.id);
   proximaImpressao();
 }
 function proximaImpressao() {
