@@ -49,7 +49,22 @@ async function hmacHex(chave: string, texto: string) {
 }
 
 // ---------------------------------------------------------------- HTTP com os apps
+// Chama a API do app. Se o login venceu (401) faz login de novo e repete uma vez;
+// se o app estiver instável (429/5xx/rede) espera um pouco e repete até 2 vezes.
 async function chamar(cfg: Cfg, metodo: string, caminho: string, corpo?: unknown, extra: Record<string, string> = {}) {
+  for (let tentativa = 1; ; tentativa++) {
+    try { return await chamarUmaVez(cfg, metodo, caminho, corpo, extra); }
+    catch (e) {
+      const st = e instanceof ErroApp ? e.status : 0;
+      const relogar = st === 401 && tentativa === 1 && !/oauth|token/.test(caminho);
+      const instavel = (st === 0 && !(e instanceof ErroApp)) || st === 429 || st === 502 || st === 503 || st === 504;
+      if (relogar) continue; // o token foi apagado em chamarUmaVez: obterToken faz login de novo
+      if (instavel && tentativa <= 2 && !caminho.includes("events:polling")) { await new Promise((r) => setTimeout(r, tentativa * 2500)); continue; }
+      throw e;
+    }
+  }
+}
+async function chamarUmaVez(cfg: Cfg, metodo: string, caminho: string, corpo?: unknown, extra: Record<string, string> = {}) {
   const od = cfg.plataforma !== "ifood";
   const base = od ? String(cfg.base_url || "").replace(/\/$/, "") : IFOOD_URL;
   if (!base) throw new ErroApp("Endereço da API do app não configurado.");
@@ -60,7 +75,7 @@ async function chamar(cfg: Cfg, metodo: string, caminho: string, corpo?: unknown
   if (od && cfg.plataforma === "keeta") headers["X-App-Signature"] = await hmacHex(cfg.client_secret, texto);
   if (!od && cfg.merchant_id && caminho.includes("events:polling")) headers["x-polling-merchants"] = cfg.merchant_id;
   const r = await fetch(base + caminho, { method: metodo, headers, body: corpo === undefined ? undefined : texto });
-  if (r.status === 401) { await db.from("integracoes").update({ token: null, token_expira: null }).eq("plataforma", cfg.plataforma); cfg.token = null; }
+  if (r.status === 401) { await db.from("integracoes").update({ token: null, token_expira: null }).eq("plataforma", cfg.plataforma); cfg.token = null; cfg.token_expira = null; }
   const t = await r.text();
   let dados: any = null; try { dados = t ? JSON.parse(t.replace(/("[^"\\]*"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"')) : null; } catch { dados = t; }
   if (!r.ok) throw new ErroApp(`${metodo} ${caminho} → ${r.status} ${typeof dados === "string" ? dados.slice(0, 200) : JSON.stringify(dados)?.slice(0, 200)}`, r.status);
@@ -380,7 +395,33 @@ async function recuperarAntigos(cfg: Cfg) {
   await log(cfg.plataforma, "recuperação", falha === 0, `${ok} pedido(s) antigo(s) recuperado(s)${falha ? `, ${falha} com erro` : ""}`);
 }
 
+// Status que o painel mandou e o app recusou por instabilidade/login: tenta de novo (pedidos das últimas 6 h, a cada ~2 min, até 5 vezes)
+async function reenviarStatus(cfg: Cfg) {
+  const desde = new Date(Date.now() - 6 * 3600000).toISOString();
+  const { data: peds } = await db.from("pedidos").select("*").eq("canal", cfg.plataforma).not("api_pedido_id", "is", null).gte("criado_em", desde)
+    .in("status", ["novo", "preparo", "pronto", "saiu", "entregue", "cancelado"]).limit(100);
+  // aceite automático que falhou (app fora do ar na hora): tenta aceitar de novo
+  for (const p of (peds ?? []).filter((x) => x.status === "novo" && cfg.confirmar_auto)) {
+    const { data: falhas } = await db.from("integracao_log").select("em").eq("pedido_id", p.id).eq("acao", "confirmar").eq("ok", false).order("id", { ascending: false }).limit(5);
+    if (!falhas?.length || falhas.length >= 5 || Date.now() - new Date(falhas[0].em).getTime() < 60000) continue;
+    try { await confirmarNoApp(cfg, p); await db.from("pedidos").update({ status: "preparo", api_sincronizado: "preparo" }).eq("id", p.id); await log(cfg.plataforma, "confirmar", true, `#${p.numero} (aceito na nova tentativa)`, p.id); }
+    catch (e) { await log(cfg.plataforma, "confirmar", false, (e as Error).message, p.id); }
+  }
+  const ordem = ["novo", "preparo", "pronto", "saiu", "entregue"];
+  for (const p of (peds ?? []).filter((x) => x.status !== "novo")) {
+    const sinc = p.api_sincronizado ?? "novo";
+    if (sinc === p.status || sinc === "cancelado") continue;
+    if (p.status !== "cancelado" && ordem.indexOf(sinc) >= ordem.indexOf(p.status)) continue;
+    // só reenvia o que já falhou antes (o envio normal acontece na hora pelo painel)
+    const { data: falhas } = await db.from("integracao_log").select("em").eq("pedido_id", p.id).eq("acao", `status ${p.status}`).eq("ok", false).order("id", { ascending: false }).limit(5);
+    if (!falhas?.length || falhas.length >= 5 || Date.now() - new Date(falhas[0].em).getTime() < 110000) continue;
+    try { await enviarStatus(cfg, p, p.status); await log(cfg.plataforma, `status ${p.status}`, true, `#${p.numero} (reenviado)`, p.id); }
+    catch (e) { await log(cfg.plataforma, `status ${p.status}`, false, (e as Error).message, p.id); }
+  }
+}
+
 async function sincronizar(cfg: Cfg) {
+  await reenviarStatus(cfg).catch((e) => log(cfg.plataforma, "reenvio de status", false, (e as Error).message));
   if (cfg.plataforma === "99food") {
     await repescar(cfg).catch((e) => log("99food", "repescagem", false, (e as Error).message));
     await recuperarAntigos(cfg).catch((e) => log("99food", "recuperação", false, (e as Error).message));
@@ -417,8 +458,10 @@ async function enviarStatus(cfg: Cfg, p: any, status: string) {
   } else if (status === "pronto") {
     if (p.tipo === "entrega" && !p.entrega_pelo_app) return; // entrega própria: o próximo passo é "saiu"
     if (ifood) await chamar(cfg, "POST", `/order/v1.0/orders/${id}/readyToPickup`);
-    else if (cfg.plataforma === "aiqfome") await chamar(cfg, "POST", `/v1/orders/${id}/ready-for-pickup`, {});
-    else await chamar(cfg, "POST", `/v1/orders/${id}/readyForPickup`);
+    else {
+      try { await chamar(cfg, "POST", `/v1/orders/${id}/readyForPickup`, {}); }
+      catch (e) { if (e instanceof ErroApp && e.status === 404 && /route|could not be found|not found/i.test(e.message)) await chamar(cfg, "POST", `/v1/orders/${id}/ready-for-pickup`, {}); else throw e; }
+    }
   } else if (status === "saiu") {
     if (p.entrega_pelo_app) return; // quem leva é o app
     if (ifood) await chamar(cfg, "POST", `/order/v1.0/orders/${id}/dispatch`);
