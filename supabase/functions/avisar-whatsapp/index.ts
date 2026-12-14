@@ -97,11 +97,51 @@ function iguais(a: string, b: string) {
   return x === 0;
 }
 
+// O número de WhatsApp (jid) é do mesmo telefone? Compara o DDD e os 8 últimos dígitos
+// (o WhatsApp às vezes guarda celular brasileiro sem o 9 da frente).
+function mesmoTelefone(pedido: string, jid: string) {
+  const a = fone(pedido), b = String(jid || "").split("@")[0].replace(/\D/g, "");
+  if (!a || !b) return false;
+  const ddd = (x: string) => x.startsWith("55") ? x.slice(2, 4) : "";
+  return ddd(a) === ddd(b) && a.slice(-8) === b.slice(-8);
+}
+async function enviarEvolution(cfg: any, telefone: string, texto: string) {
+  const inst = cfg.zapi_instancia || INSTANCIA_PADRAO;
+  // 1) pergunta ao WhatsApp qual é o número certo desse telefone e só manda se for o mesmo telefone do pedido
+  let destino = fone(telefone);
+  try {
+    const r = await evo(cfg, "POST", `/chat/whatsappNumbers/${inst}`, { numbers: [destino] });
+    const item = Array.isArray(r) ? r[0] : null;
+    if (item && item.exists === false) throw new Error("Esse número não tem WhatsApp.");
+    if (item?.jid) {
+      if (String(item.jid).endsWith("@s.whatsapp.net") && !mesmoTelefone(telefone, item.jid))
+        throw new Error(`Não enviei: o WhatsApp devolveu outro número (${String(item.jid).split("@")[0]}) para ${destino}.`);
+      if (String(item.jid).endsWith("@s.whatsapp.net")) destino = String(item.jid).split("@")[0];
+    }
+  } catch (e) { if (!(e instanceof ErroEvo)) throw e; /* se a consulta falhar, segue com o número digitado */ }
+  // 2) manda (repete uma vez quando a Evolution dá o erro interno "Cannot read properties of undefined")
+  let res: any;
+  for (let t = 1; ; t++) {
+    try { res = await evo(cfg, "POST", `/message/sendText/${inst}`, { number: destino, text: texto, delay: 1200 }); break; }
+    catch (e) {
+      if (t === 1 && e instanceof ErroEvo && e.status >= 500 && /undefined|null/i.test(e.message)) { await new Promise((r) => setTimeout(r, 2500)); continue; }
+      throw e;
+    }
+  }
+  // 3) confere para quem foi de verdade; se foi para outro número, apaga na hora e avisa
+  const jid = String(res?.key?.remoteJidAlt && String(res.key.remoteJid).endsWith("@lid") ? res.key.remoteJidAlt : res?.key?.remoteJid ?? "");
+  if (jid.endsWith("@s.whatsapp.net") && !mesmoTelefone(telefone, jid)) {
+    await evo(cfg, "DELETE", `/chat/deleteMessageForEveryone/${inst}`, { id: res.key.id, remoteJid: res.key.remoteJid, fromMe: true }).catch(() => {});
+    throw new Error(`A mensagem foi parar em outro número (${jid.split("@")[0]}) e foi apagada. Telefone do pedido: ${telefone}.`);
+  }
+  return res;
+}
+
 async function enviar(cfg: any, telefone: string, texto: string) {
   if (cfg?.zapi_tipo === "evolution") {
     if (!cfg.zapi_token) throw new Error("Cole a chave da Evolution no painel.");
     try {
-      return await evo(cfg, "POST", `/message/sendText/${cfg.zapi_instancia || INSTANCIA_PADRAO}`, { number: fone(telefone), text: texto, delay: 1200 });
+      return await enviarEvolution(cfg, telefone, texto);
     } catch (e) {
       if (e instanceof ErroEvo && e.status !== 401 && e.status < 500 && e.status > 0) {
         const st = await evoEstado(cfg).catch(() => "");
@@ -236,6 +276,20 @@ Deno.serve(async (req) => {
   }
 
   // Teste pelo painel
+  if (e.diag_whats) {
+    if (!(await ehAdmin(req))) return json({ erro: "Somente o dono da loja." }, 403);
+    const inst = cfg?.zapi_instancia || INSTANCIA_PADRAO, d = String(e.diag_whats).replace(/\D/g, "");
+    const out: Record<string, unknown> = {};
+    out.numeros = await evo(cfg, "POST", `/chat/whatsappNumbers/${inst}`, { numbers: [d] }).catch((x) => String(x.message));
+    for (const jid of [d + "@s.whatsapp.net", d.slice(0, 4) + d.slice(5) + "@s.whatsapp.net"]) {
+      const r = await evo(cfg, "POST", `/chat/findMessages/${inst}`, { where: { key: { remoteJid: jid } }, limit: 15 }).catch((x) => String(x.message));
+      const lista = (r as any)?.messages?.records ?? (Array.isArray(r) ? r : []);
+      out[jid] = Array.isArray(lista) ? lista.slice(0, 15).map((m: any) => ({ quando: m.messageTimestamp, deMim: m.key?.fromMe, jid: m.key?.remoteJid, alt: m.key?.remoteJidAlt,
+        texto: String(m.message?.conversation ?? m.message?.extendedTextMessage?.text ?? "").slice(0, 70) })) : r;
+    }
+    return json(out);
+  }
+
   if (e.teste) {
     if (!(await ehAdmin(req))) return json({ erro: "Somente o dono da loja." }, 403);
     try { await enviar(cfg, e.telefone, e.texto || `✅ Teste do WhatsApp automático da ${loja?.nome}. Está funcionando!`); return json({ ok: true }); }
