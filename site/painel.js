@@ -3301,7 +3301,14 @@ function telaLoja() {
   $("#sSalvar").onclick = async () => {
     const dados = {};
     C().querySelectorAll("[data-c]").forEach((i) => { dados[i.dataset.c] = i.type === "checkbox" ? i.checked : i.type === "number" ? Number(i.value) || 0 : i.value.trim(); });
-    dados.whatsapp = String(dados.whatsapp).replace(/\D/g, "");
+    // WhatsApp da loja: aceita com ou sem o 55; tem que ser DDD + 8 ou 9 dígitos (um dígito a mais manda os pedidos para outra pessoa)
+    {
+      let w = String(dados.whatsapp).replace(/\D/g, "");
+      if (w && !w.startsWith("55")) w = "55" + w;
+      if (w && !/^55[1-9][1-9](9\d{8}|[2-8]\d{7})$/.test(w))
+        return $("#sErro").textContent = `O WhatsApp da loja está com número errado (${w.length - 2} dígitos depois do 55). Digite DDD + número, ex.: (43) 99999-9999.`;
+      dados.whatsapp = w;
+    }
     if (dados.link_avaliacao_google && !/^https:\/\//.test(dados.link_avaliacao_google)) return $("#sErro").textContent = "O link do Google precisa começar com https://";
     dados.link_avaliacao_google = dados.link_avaliacao_google || null;
     if (!dados.aceita_entrega && !dados.aceita_retirada) return $("#sErro").textContent = "Ative entrega ou retirada.";
