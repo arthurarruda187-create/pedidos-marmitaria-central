@@ -209,7 +209,17 @@ async function buscarEventos(cfg: Cfg): Promise<Evento[]> {
     caminho += "?" + q.toString();
   }
   const { status, dados } = await chamar(cfg, "GET", caminho);
-  const lista = status === 204 ? [] : Array.isArray(dados) ? dados : (dados?.events ?? []);
+  const lista: any[] = status === 204 ? [] : Array.isArray(dados) ? dados : (dados?.events ?? []);
+  if (cfg.plataforma === "aiqfome") {
+    // a fila do aiqfome devolve no máximo 100 eventos e guarda os que não reconhecemos (ex.: CONCLUDED, que o app não deixa
+    // reconhecer); por isso busca também só os de pedido novo, para um pedido novo nunca ficar atrás desses
+    try {
+      const r = await chamar(cfg, "GET", "/v1/events:polling?eventType=CREATED");
+      const novos: any[] = r.status === 204 ? [] : Array.isArray(r.dados) ? r.dados : (r.dados?.events ?? []);
+      const vistos = new Set(lista.map((e) => String(e.eventId ?? e.id)));
+      for (const e of novos) if (!vistos.has(String(e.eventId ?? e.id))) lista.push(e);
+    } catch (e) { await logLimitado("aiqfome", "busca de pedidos novos", (e as Error).message); }
+  }
   return lista.map((e: any) => ({ id: e.eventId ?? e.id, codigo: e.eventType, pedidoId: e.orderId, bruto: e }));
 }
 async function confirmarEventos(cfg: Cfg, evs: Evento[]) {
@@ -343,6 +353,61 @@ async function onboardingAiq(cfg: Cfg, forcar = false) {
   await log("aiqfome", "onboarding", r.ok, `loja ${lojaId} → ${r.status} ${t.slice(0, 300)}`);
 }
 
+// aiqfome: rede de segurança. A cada ~2 min confere na lista de pedidos da loja (API V2) se algum pedido de hoje
+// não entrou no painel. Pedido recente (até 30 min, não pronto e não cancelado) entra normal; mais antigo só fica
+// registrado como "pedido faltando", para a loja decidir (pode já ter sido lançado à mão).
+let lojasAiq: { ids: string[]; em: number } | null = null;
+async function aiqV2(cfg: Cfg, caminho: string) {
+  const token = await obterToken(cfg);
+  const r = await fetch(`${AIQ}/api/v2${caminho}`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+  const t = await r.text();
+  let j: any = null; try { j = t ? JSON.parse(t) : null; } catch { j = t; }
+  if (!r.ok) throw new ErroApp(`GET /api/v2${caminho} → ${r.status} ${t.slice(0, 200)}`, r.status);
+  return j;
+}
+async function lojasDoAiq(cfg: Cfg): Promise<{ id: string; nome: string }[]> {
+  const j = await aiqV2(cfg, "/store");
+  const lista = Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : j?.data ? [j.data] : [];
+  return lista.filter((l: any) => l?.id).map((l: any) => ({ id: String(l.id), nome: String(l.name ?? l.store_name ?? l.nome ?? "") }));
+}
+const horaAiq = (s: string) => new Date(/[zZ]|[+-]\d\d:?\d\d$/.test(s) ? s : s.replace(" ", "T") + "-03:00").getTime();
+async function conferirPedidosAiq(cfg: Cfg) {
+  if (!lojasAiq || Date.now() - lojasAiq.em > 6 * 3600000) {
+    const ls = await lojasDoAiq(cfg);
+    const ids = ls.map((l) => l.id);
+    if (cfg.merchant_id && !ids.includes(cfg.merchant_id)) ids.push(cfg.merchant_id);
+    lojasAiq = { ids, em: Date.now() };
+  }
+  const hojeBR = new Date(Date.now() - 3 * 3600000).toISOString().slice(0, 10);
+  const ontemBR = new Date(Date.now() - 27 * 3600000).toISOString().slice(0, 10);
+  const achados: any[] = [];
+  for (const loja of lojasAiq.ids.slice(0, 5)) {
+    const j = await aiqV2(cfg, `/orders/search?filter[store_id]=${loja}&filter[date_start]=${ontemBR}&filter[date_end]=${hojeBR}`);
+    for (const o of (Array.isArray(j?.data) ? j.data : [])) if (o?.order_id) achados.push(o);
+  }
+  if (!achados.length) return;
+  const ids = [...new Set(achados.map((o) => String(o.order_id)))];
+  const { data: ja } = await db.from("pedidos").select("api_pedido_id").eq("canal", "aiqfome").in("api_pedido_id", ids);
+  const tem = new Set((ja ?? []).map((r) => r.api_pedido_id));
+  for (const o of achados) {
+    const id = String(o.order_id);
+    if (tem.has(id)) continue;
+    tem.add(id);
+    if (o.is_cancelled) continue;
+    const idade = Date.now() - horaAiq(String(o.created_at ?? ""));
+    const recente = idade >= 0 && idade < 30 * 60000 && !o.is_ready && !o.is_delivered;
+    if (recente) {
+      try {
+        await criarPedido(cfg, id);
+        await log("aiqfome", "conferência", true, `${id}: pedido não veio na busca normal e foi lançado pela conferência`);
+      } catch (e) { await log("aiqfome", "conferência", false, `${id}: ${(e as Error).message}`); }
+    } else {
+      const { count } = await db.from("integracao_log").select("id", { count: "exact", head: true }).eq("plataforma", "aiqfome").eq("acao", "pedido faltando").like("detalhe", `${id}%`);
+      if (!count) await log("aiqfome", "pedido faltando", false, `${id} (${o.user_name ?? "cliente"}, ${o.created_at ?? "?"}) está no aiqfome e não entrou no painel`);
+    }
+  }
+}
+
 // Repescagem: pedido avisado pelo app nas últimas 6 h que ainda não entrou (a busca falhou na hora) é buscado de novo
 // a cada ~2 min, até 15 tentativas.
 async function repescar(cfg: Cfg) {
@@ -435,6 +500,8 @@ async function sincronizar(cfg: Cfg) {
     }
     throw e;
   }
+  if (cfg.plataforma === "aiqfome" && Math.floor(Date.now() / 30000) % 4 === 0)
+    await conferirPedidosAiq(cfg).catch((e) => logLimitado("aiqfome", "conferência", (e as Error).message));
   const feitos: Evento[] = [];
   for (const e of evs) {
     try { await processar(cfg, e); feitos.push(e); }
@@ -647,7 +714,19 @@ Deno.serve(async (req) => {
       cfg.token = null; cfg.token_expira = null;
       await obterToken(cfg);
       let info = "Login no app OK.";
-      if (cfg.plataforma === "aiqfome") { const { status } = await chamar(cfg, "GET", "/v1/events:polling"); info += ` Busca de pedidos respondeu ${status}.`; }
+      if (cfg.plataforma === "aiqfome") {
+        const { status, dados } = await chamar(cfg, "GET", "/v1/events:polling");
+        const evs: any[] = Array.isArray(dados) ? dados : (dados?.events ?? []);
+        const tipos: Record<string, number> = {};
+        for (const e of evs) tipos[e.eventType] = (tipos[e.eventType] ?? 0) + 1;
+        info += ` Busca de pedidos respondeu ${status} com ${evs.length} evento(s)${evs.length ? ` (${Object.entries(tipos).map(([k, v]) => `${k}: ${v}`).join(", ")})` : ""}.`;
+        try { const r2 = await chamar(cfg, "GET", "/v1/events:polling?eventType=CREATED"); const n = Array.isArray(r2.dados) ? r2.dados.length : (r2.dados?.events?.length ?? 0); info += ` Só pedidos novos: ${r2.status} com ${n}.`; }
+        catch (e) { info += ` Só pedidos novos: ${(e as Error).message.slice(0, 120)}.`; }
+        try { const ls = await lojasDoAiq(cfg); info += ` Lojas: ${ls.map((l) => `${l.id} ${l.nome}`).join("; ") || "nenhuma"} (salva: ${cfg.merchant_id ?? "-"}).`; }
+        catch (e) { info += ` Lojas: ${(e as Error).message.slice(0, 120)}.`; }
+        try { lojasAiq = null; await conferirPedidosAiq(cfg); info += " Conferência da lista de pedidos rodou."; }
+        catch (e) { info += ` Conferência: ${(e as Error).message.slice(0, 160)}.`; }
+      }
       if (cfg.plataforma === "ifood" && cfg.merchant_id) {
         try {
           const { dados } = await chamar(cfg, "GET", `/merchant/v1.0/merchants/${cfg.merchant_id}/status`);
