@@ -91,6 +91,40 @@ async function evoConectar(cfg: any) {
   return { estado: "qr", qr: d?.base64 || null };
 }
 
+// Quando o PC liga, a Evolution às vezes sobe com o WhatsApp "parado": tudo responde
+// 500 "Cannot read properties of undefined (reading 'onWhatsApp')" até alguém clicar em Conectar.
+// Aqui a própria função manda reconectar (a sessão salva volta sem QR Code) e espera ficar pronto.
+const parado = (e: unknown) => e instanceof ErroEvo && e.status >= 500 && /of undefined|of null|Connection Closed/i.test(e.message);
+async function religar(cfg: any): Promise<boolean> {
+  const inst = cfg.zapi_instancia || INSTANCIA_PADRAO;
+  await evo(cfg, "GET", `/instance/connect/${inst}`).catch(() => {});
+  for (let i = 0; i < 8; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    if ((await evoEstado(cfg).catch(() => "")) === "open") { await new Promise((r) => setTimeout(r, 1500)); return true; }
+  }
+  return false;
+}
+
+// A cada 5 min (junto com o sinal de vida do PC): confere se o WhatsApp está de pé e manda de novo o que falhou
+// na última meia hora — só se o pedido ainda estiver na mesma situação da mensagem.
+async function cuidarDoWhats(cfg: any, loja: any) {
+  if (!loja?.whatsapp_auto) return;
+  const estado = await evoEstado(cfg).catch(() => "offline");
+  if (estado === "offline" || estado === "inexistente") return;
+  if (estado !== "open" && !(await religar(cfg))) return;
+  const { data: ms } = await db.from("mensagens_whatsapp").select("id,pedido_id,status,telefone,texto,erro").eq("ok", false)
+    .gte("criado_em", new Date(Date.now() - 30 * 60000).toISOString()).neq("status", "pix").order("id").limit(12);
+  for (const m of ms ?? []) {
+    if (!m.telefone || !m.texto || /não tem WhatsApp|outro número/i.test(m.erro ?? "")) continue;
+    const { data: p } = await db.from("pedidos").select("status").eq("id", m.pedido_id).maybeSingle();
+    if (p?.status !== m.status) continue;
+    const { data: minha } = await db.from("mensagens_whatsapp").update({ ok: null, erro: "reenviando" }).eq("id", m.id).eq("ok", false).select("id");
+    if (!minha?.length) continue; // outra chamada já pegou
+    try { await enviar(cfg, m.telefone, m.texto); await db.from("mensagens_whatsapp").update({ ok: true, erro: null }).eq("id", m.id); }
+    catch (err) { await db.from("mensagens_whatsapp").update({ ok: false, erro: (err as Error).message.slice(0, 300) }).eq("id", m.id); }
+  }
+}
+
 function iguais(a: string, b: string) {
   if (!a || !b || a.length !== b.length) return false;
   let x = 0; for (let i = 0; i < a.length; i++) x |= a.charCodeAt(i) ^ b.charCodeAt(i);
@@ -118,13 +152,15 @@ async function enviarEvolution(cfg: any, telefone: string, texto: string) {
         throw new Error(`Não enviei: o WhatsApp devolveu outro número (${String(item.jid).split("@")[0]}) para ${destino}.`);
       if (String(item.jid).endsWith("@s.whatsapp.net")) destino = String(item.jid).split("@")[0];
     }
-  } catch (e) { if (!(e instanceof ErroEvo)) throw e; /* se a consulta falhar, segue com o número digitado */ }
+  } catch (e) {
+    if (parado(e) && !(await religar(cfg))) throw new Error("WhatsApp desconectado no PC — clique em Conectar WhatsApp no painel e leia o QR Code.");
+    if (!(e instanceof ErroEvo)) throw e; /* se a consulta falhar, segue com o número digitado */ }
   // 2) manda (repete uma vez quando a Evolution dá o erro interno "Cannot read properties of undefined")
   let res: any;
   for (let t = 1; ; t++) {
     try { res = await evo(cfg, "POST", `/message/sendText/${inst}`, { number: destino, text: texto, delay: 1200 }); break; }
     catch (e) {
-      if (t === 1 && e instanceof ErroEvo && e.status >= 500 && /undefined|null/i.test(e.message)) { await new Promise((r) => setTimeout(r, 2500)); continue; }
+      if (t === 1 && parado(e) && await religar(cfg)) continue;
       throw e;
     }
   }
@@ -237,7 +273,10 @@ Deno.serve(async (req) => {
       return json({ erro: "chave não confere — cole a chave no painel (WhatsApp automático → Evolution)" }, 401);
     if (!/^https:\/\/[a-z0-9.-]+(:\d+)?$/i.test(url)) return json({ erro: "endereço inválido" }, 400);
     const { error } = await db.from("config_privada").update({ evo_url: url, evo_visto_em: new Date().toISOString() }).eq("id", 1);
-    return error ? json({ erro: error.message }, 500) : json({ ok: true });
+    if (error) return json({ erro: error.message }, 500);
+    const tarefa = cuidarDoWhats({ ...cfg, evo_url: url }, loja).catch((x) => console.error("cuidarDoWhats", x));
+    (globalThis as any).EdgeRuntime?.waitUntil?.(tarefa); // responde já e continua trabalhando
+    return json({ ok: true });
   }
 
   // Painel: estado / QR Code / desconectar
