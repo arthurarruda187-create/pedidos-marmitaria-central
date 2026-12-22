@@ -50,7 +50,7 @@
   <button id="btnInstalar" class="oculto" style="margin-top:.5rem;border:0;border-radius:10px;padding:.5rem .8rem;background:#fff;color:#111827;font-weight:700">📲 Instalar o app no celular</button></header>
 <main id="lista"></main>
 <script type="module">
-import { sb, SUPABASE_URL, SUPABASE_ANON_KEY, brl, esc, NOMES_PAGAMENTO, foneWhats, foneBonito } from "./comum.js";
+import { sb, SUPABASE_URL, SUPABASE_ANON_KEY, brl, esc, NOMES_PAGAMENTO, foneWhats, foneBonito, buscarNet } from "./comum.js";
 
 import { ligarBotaoInstalar } from "./app.js";
 // o link da loja traz o código do entregador (?t=...). Guardamos no celular para o app instalado abrir direto.
@@ -64,13 +64,19 @@ const NOMES_ST = { preparo: "Em preparo", pronto: "Pronto", saiu: "Saiu" };
 const toast = (t) => { const d = document.createElement("div"); d.className = "toast"; d.textContent = t; document.body.appendChild(d); setTimeout(() => d.remove(), 2800); };
 let dados = null, ocupado = false;
 
-async function carregar() {
+async function carregar(forcar = false) {
   if (ocupado) return;
   const { data, error } = await sb.rpc("entregador_dados", { p_token: token });
   if (error) { document.getElementById("sub").textContent = "Sem internet — tentando de novo…"; return; }
   if (!data) { document.getElementById("lista").innerHTML = `<div class="vazio">Link inválido ou desativado.<br>Peça um link novo para a loja.</div>`; document.getElementById("sub").textContent = ""; return; }
-  dados = data; desenhar();
+  // não redesenha enquanto o entregador digita o código (antes apagava o que ele estava digitando a cada 20 s)
+  const digitando = [...document.querySelectorAll(".codigo input")].some((i) => i.value || i === document.activeElement);
+  const igual = JSON.stringify(data) === JSON.stringify(dados);
+  dados = data;
+  if (!forcar && (igual || (digitando && Date.now() - ultimaTecla < 120000))) { document.getElementById("sub").textContent = `${dados.loja} · ${dados.feitos_hoje} entrega(s) hoje`; return; }
+  desenhar();
 }
+let ultimaTecla = 0; addEventListener("input", () => { ultimaTecla = Date.now(); });
 
 function pagamento(p) {
   if (p.pagamento_status === "pago" || p.pagamento === "pago_app") return `<div class="pag pago">✓ Já pago — não cobrar</div>`;
@@ -126,7 +132,7 @@ async function saiu(id, b) {
   const { data, error } = await sb.rpc("entregador_saiu", { p_token: token, p_pedido: id });
   ocupado = false;
   if (error || data !== "ok") { b.disabled = false; return toast(error ? "Sem internet. Tente de novo." : data); }
-  toast("Boa entrega! 🛵"); carregar();
+  toast("Boa entrega! 🛵"); carregar(true);
 }
 
 // sai com todos os pedidos de uma vez (o cliente de cada um é avisado que saiu)
@@ -140,7 +146,7 @@ async function sairRota(lista, b) {
   }
   ocupado = false;
   toast(erros.length ? `Saíram ${ok}. Não deu: ${erros.join(", ")}` : `Boa rota! 🛵 ${ok} pedido${ok === 1 ? "" : "s"} saíram`);
-  carregar();
+  carregar(true);
 }
 
 async function finalizar(card, b) {
@@ -156,22 +162,22 @@ async function finalizar(card, b) {
     let { data, error } = await sb.rpc("entregador_finalizar", { p_token: token, p_pedido: id, p_codigo: codigo });
     if (error) throw error;
     if (data === "externo") { // pedido de app: o código é conferido no próprio app
-      const r = await fetch(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST",
+      const r = await buscarNet(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST",
         headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
-        body: JSON.stringify({ acao: "verificar_codigo", token, pedido_id: id, codigo }) });
+        body: JSON.stringify({ acao: "verificar_codigo", token, pedido_id: id, codigo }) }, 45000);
       const j = await r.json().catch(() => ({}));
       data = j.ok ? "ok" : (j.erro || "Não foi possível conferir o código no app.");
     }
     if (data !== "ok") { erro.textContent = data; b.disabled = false; inp?.select(); return; }
     card.innerHTML = `<div class="feito">✅ Pedido #${card.querySelector(".num")?.textContent?.replace("#", "") || ""} entregue!</div>`;
     toast("Entrega finalizada ✅");
-    setTimeout(carregar, 1500);
+    setTimeout(() => carregar(true), 1500);
   } catch { erro.textContent = "Sem internet. Tente de novo."; b.disabled = false; }
   finally { ocupado = false; }
 }
 
 if (!token) document.getElementById("lista").innerHTML = `<div class="vazio">Abra pelo link que a loja mandou.</div>`;
-else { carregar(); setInterval(carregar, 20000); document.addEventListener("visibilitychange", () => { if (!document.hidden) carregar(); }); }
+else { carregar(true); setInterval(() => carregar(), 20000); document.addEventListener("visibilitychange", () => { if (!document.hidden) carregar(); }); }
 </script>
 </body>
 </html>

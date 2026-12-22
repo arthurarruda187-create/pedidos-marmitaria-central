@@ -1,7 +1,42 @@
-import { createClient } from "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2/+esm";
+import { createClient } from "./supabase.js"; // cópia dentro do site: o app abre mesmo se outro site estiver fora do ar
 import { SUPABASE_URL, SUPABASE_ANON_KEY } from "./config.js";
 
-export const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+// ---------- Rede ----------
+/** fetch com tempo limite: internet "pendurada" vira erro em vez de travar a tela para sempre. */
+export async function buscarNet(url, opc = {}, limiteMs = 20000) {
+  const ctl = new AbortController(), fora = opc.signal;
+  const parar = () => ctl.abort();
+  if (fora) { if (fora.aborted) ctl.abort(); else fora.addEventListener("abort", parar, { once: true }); }
+  const t = setTimeout(parar, limiteMs);
+  try { return await fetch(url, { ...opc, signal: ctl.signal }); }
+  finally { clearTimeout(t); fora?.removeEventListener("abort", parar); }
+}
+/** Mensagem que a pessoa entende (os navegadores dizem "Failed to fetch", "Load failed", "aborted"...). */
+export const ehErroDeRede = (e) => !!e && (e.name === "AbortError" || e.name === "AuthRetryableFetchError" || (e.status === 0 && !e.code)
+  || /failed to fetch|load failed|networkerror|network request failed|aborted|timed? ?out|err_/i.test(String(e.message || e)));
+export const erroClaro = (e) => ehErroDeRede(e) ? "Sem internet ou conexão lenta. Tente de novo." : (e?.message || "Algo deu errado. Tente de novo.");
+/** Identificador único (aparelhos antigos não têm crypto.randomUUID). */
+export function novoId() {
+  try { if (crypto.randomUUID) return crypto.randomUUID(); } catch { /* segue */ }
+  const b = crypto.getRandomValues(new Uint8Array(16)); b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+export const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
+  global: { fetch: async (url, opc = {}) => {
+    const envio = String(url?.url || url).includes("/storage/"); // foto pode demorar mais
+    const leitura = !opc.method || opc.method === "GET" || opc.method === "HEAD";
+    try { return await buscarNet(url, opc, envio ? 90000 : 20000); }
+    catch (e) { // leitura que falhou por um soluço da internet: tenta mais uma vez
+      if (!leitura || opc.signal?.aborted) throw e;
+      await new Promise((r) => setTimeout(r, 700));
+      return buscarNet(url, opc, 20000);
+    }
+  } },
+  // o sinal de vida roda fora da página: com a janela minimizada o navegador não derruba a conexão ao vivo
+  realtime: { worker: typeof Worker !== "undefined" },
+});
 export { SUPABASE_URL, SUPABASE_ANON_KEY };
 
 export const brl = (v) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });

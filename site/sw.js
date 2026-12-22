@@ -1,23 +1,45 @@
-// Service worker: faz o cardápio e o painel funcionarem como app no celular.
-// Páginas e código: sempre tenta a versão nova da internet; sem internet, usa a última salva.
+// Service worker: faz o cardápio e o painel abrirem na hora, mesmo com a internet ruim ou caída.
+// Os arquivos do app são guardados como um pacote só. Uma versão nova só entra quando TODOS os arquivos dela
+// chegaram inteiros (a publicação grava aqui a "impressão digital" de cada um). Se algo falhar, a versão atual continua valendo.
 // Dados (pedidos, cardápio) nunca ficam guardados aqui: vêm sempre do Supabase.
-const VERSAO = "app-v46";
-const BASE = [
-  "./", "./index.html", "./painel.html", "./painel.js", "./comum.js", "./config.js", "./app.js",
-  "./cliente.webmanifest", "./painel.webmanifest",
-  "./icones/cliente-192.png", "./icones/painel-192.png",
+const VERSAO = "app-v47";
+const PACOTE = null; // preenchido sozinho ao publicar (.github/workflows/publicar-site.yml): { "painel.js": "sha256…", … }
+const PADRAO = [
+  "index.html", "painel.html", "entregador.html", "painel.js", "comum.js", "config.js", "app.js", "supabase.js", "qrcode.js",
+  "cliente.webmanifest", "painel.webmanifest", "entregador.webmanifest", "icones/cliente-192.png", "icones/painel-192.png",
 ];
+const ARQUIVOS = PACOTE ? Object.keys(PACOTE) : PADRAO;
+const EXTERNOS = "externos-1"; // fontes e mapa (continuam de uma versão para outra)
+const raiz = new URL("./", self.location.href);
+const endereco = (nome) => new URL(nome, raiz).href;
+
+async function impressaoDigital(resp) {
+  const h = await crypto.subtle.digest("SHA-256", await resp.arrayBuffer());
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+async function baixar(nome) {
+  for (let t = 1; ; t++) {
+    try {
+      // cache: "reload" = direto do servidor; "?v=" foge da cópia velha que a rede do GitHub guarda por alguns minutos
+      const r = await fetch(new Request(`${endereco(nome)}?v=${VERSAO}-${t}`, { cache: "reload" }));
+      if (!r.ok) throw new Error(`${nome}: ${r.status}`);
+      if (PACOTE && (await impressaoDigital(r.clone())) !== PACOTE[nome]) throw new Error(`${nome}: ainda é a versão antiga`);
+      return new Response(await r.blob(), { status: 200, headers: { "Content-Type": r.headers.get("Content-Type") || "application/octet-stream" } });
+    } catch (e) { if (t >= 4) throw e; await new Promise((ok) => setTimeout(ok, t * 2500)); }
+  }
+}
 
 self.addEventListener("install", (e) => {
-  // cache: "reload" = baixa do servidor de verdade (não do cache do navegador, que pode estar com a versão velha)
-  e.waitUntil(caches.open(VERSAO).then((c) => c.addAll(BASE.map((u) => new Request(u, { cache: "reload" })))).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    const prontos = await Promise.all(ARQUIVOS.map(async (n) => [n, await baixar(n)]));
+    const c = await caches.open(VERSAO);
+    await Promise.all(prontos.map(([n, r]) => c.put(endereco(n), r)));
+    await self.skipWaiting();
+  })().catch(async (err) => { await caches.delete(VERSAO); throw err; }));
 });
 
 self.addEventListener("activate", (e) => {
-  e.waitUntil(
-    caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSAO).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+  e.waitUntil(caches.keys().then((ks) => Promise.all(ks.filter((k) => k !== VERSAO && k !== EXTERNOS).map((k) => caches.delete(k)))).then(() => self.clients.claim()));
 });
 
 self.addEventListener("fetch", (e) => {
@@ -28,32 +50,20 @@ self.addEventListener("fetch", (e) => {
   // API do Supabase: nunca intercepta (pedidos sempre ao vivo)
   if (url.hostname.endsWith("supabase.co")) return;
 
-  // bibliotecas e fontes externas: usa a cópia salva e atualiza por trás
-  if (url.hostname === "cdn.jsdelivr.net" || url.hostname.endsWith("googleapis.com") || url.hostname.endsWith("gstatic.com")) {
-    e.respondWith(caches.open(VERSAO).then(async (c) => {
+  // fontes e mapa: usa a cópia salva e atualiza por trás
+  if (["fonts.googleapis.com", "fonts.gstatic.com", "unpkg.com", "cdn.jsdelivr.net"].includes(url.hostname)) {
+    e.respondWith(caches.open(EXTERNOS).then(async (c) => {
       const salvo = await c.match(req);
-      const novo = fetch(req).then((r) => { if (r.ok || r.type === "opaque") c.put(req, r.clone()); return r; }).catch(() => salvo);
-      return salvo || novo;
+      const novo = fetch(req).then((r) => { if (r.ok || r.type === "opaque") c.put(req, r.clone()).catch(() => {}); return r; });
+      if (salvo) { novo.catch(() => {}); return salvo; }
+      return novo;
     }));
     return;
   }
 
-  if (url.origin !== location.origin) return;
-
-  // arquivos do próprio site: internet primeiro; se a internet demorar mais de 2,5 s
-  // (ou cair), usa a cópia salva — a versão nova fica guardada para a próxima abertura
-  // "no-cache": sempre confere com o servidor se tem versão nova (resposta rápida quando não mudou)
-  const daRede = fetch(req.url, { cache: "no-cache" }).then((r) => {
-    if (r.ok) { const copia = r.clone(); caches.open(VERSAO).then((c) => c.put(req, copia)); }
-    return r;
-  });
-  const salvo = () => caches.match(req, { ignoreSearch: req.mode === "navigate" })
-    .then((x) => x || (req.mode === "navigate" ? caches.match(url.pathname.includes("painel") ? "./painel.html" : "./index.html") : null));
-  e.respondWith(new Promise((ok) => {
-    let feito = false;
-    const fim = (r) => { if (!feito && r) { feito = true; ok(r); } };
-    const t = setTimeout(() => salvo().then(fim), 2500);
-    daRede.then((r) => { clearTimeout(t); fim(r); })
-      .catch(() => { clearTimeout(t); salvo().then((x) => { fim(x || Response.error()); }); });
-  }));
+  if (url.origin !== raiz.origin || !url.pathname.startsWith(raiz.pathname)) return;
+  let nome = decodeURIComponent(url.pathname.slice(raiz.pathname.length)) || "index.html";
+  if (url.searchParams.has("semcache")) return; // botão "Reparar"
+  if (!ARQUIVOS.includes(nome)) return; // o resto do site vai direto para a internet
+  e.respondWith(caches.open(VERSAO).then((c) => c.match(endereco(nome))).then((x) => x || fetch(req)));
 });

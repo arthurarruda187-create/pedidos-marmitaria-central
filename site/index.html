@@ -177,7 +177,7 @@
 <div id="modais"></div>
 
 <script type="module">
-import { sb, SUPABASE_URL, SUPABASE_ANON_KEY, brl, esc, $, NOMES_PAGAMENTO, textoPedido, precoEfetivo, precoAPartir, proximaAbertura, textoHorarios, taxaDoBairro, carregarRuas, buscarRuas, taxaPorFaixa, kmLinhaReta, carregarLeaflet, desenharRaios, CSS_MAPA, diaBR, doDia, horariosParaAgendar, textoAgendado } from "./comum.js";
+import { sb, SUPABASE_URL, SUPABASE_ANON_KEY, brl, esc, $, NOMES_PAGAMENTO, textoPedido, precoEfetivo, precoAPartir, proximaAbertura, textoHorarios, taxaDoBairro, carregarRuas, buscarRuas, taxaPorFaixa, kmLinhaReta, carregarLeaflet, desenharRaios, CSS_MAPA, diaBR, doDia, horariosParaAgendar, textoAgendado, buscarNet, erroClaro, novoId } from "./comum.js";
 import { ligarBotaoInstalar } from "./app.js";
 
 let loja = null, aberta = false, horarios = [], bairros = [], categorias = [], produtos = [], grupos = [], opcoes = [];
@@ -231,7 +231,7 @@ async function carregar() {
     return true;
   }
   const d = await novo;
-  if (!d) { $("#app").innerHTML = `<div class="carregando">Não foi possível carregar o cardápio.<br>Verifique sua internet e recarregue a página.</div>`; return false; }
+  if (!d) { $("#app").innerHTML = `<div class="carregando">Não foi possível carregar o cardápio.<br>Verifique sua internet. Vou tentar de novo sozinho…<br><br><a href="" onclick="location.reload();return false">Tentar agora</a></div>`; setTimeout(() => location.reload(), 8000); return false; }
   gravar("cacheCardapio", d); aplicar(d);
   return true;
 }
@@ -246,7 +246,7 @@ async function buscarDados() {
     sb.from("grupos_adicionais").select("*").order("ordem"),
     sb.from("opcoes_adicionais").select("*").order("ordem").order("nome"),
   ]);
-  if (l.error || p.error) return null;
+  if (l.error || a.error || h.error || b.error || c.error || p.error || g.error || o.error) return null; // cardápio pela metade (ex.: sem os tamanhos) é pior que o da última cópia
   return { loja: l.data, aberta: !!a.data, horarios: h.data || [], bairros: b.data || [], categorias: c.data || [],
     produtos: p.data || [], grupos: g.data || [], opcoes: o.data || [] };
 }
@@ -789,15 +789,15 @@ function abrirSacola() {
     }
     if (!naMesa) gravar("cliente", { ...salvo, nome: dados.cliente_nome, tel: dados.cliente_telefone || salvo.tel, ...(naMesa ? {} : { end: dados.endereco, rua: $("#cRua", m).value.trim(), num: $("#cNum", m).value.trim(), compl: $("#cCompl", m).value.trim(), email: dados.cliente_email, bairro_id: dados.bairro_id, tipo, pag: dados.pagamento, ponto: modoMapa ? ponto : salvo.ponto, empresa: dados.empresa || "" }) });
     // mesma chave enquanto o cliente tenta de novo: se o 1º envio chegou e a resposta se perdeu, não duplica
-    if (!window.__chaveEnvio || window.__chaveEnvioDe !== JSON.stringify(dados)) { window.__chaveEnvio = crypto.randomUUID(); window.__chaveEnvioDe = JSON.stringify(dados); }
+    if (!window.__chaveEnvio || window.__chaveEnvioDe !== JSON.stringify(dados)) { window.__chaveEnvio = novoId(); window.__chaveEnvioDe = JSON.stringify(dados); }
     dados.chave_envio = window.__chaveEnvio;
     btn.disabled = true; btn.firstElementChild.textContent = "Enviando…";
     try {
-      const r = await fetch(`${SUPABASE_URL}/functions/v1/criar-pedido`, {
+      const r = await buscarNet(`${SUPABASE_URL}/functions/v1/criar-pedido`, {
         method: "POST",
         headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` },
         body: JSON.stringify(dados),
-      });
+      }, 40000);
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.erro || "Não foi possível enviar o pedido. Tente de novo.");
       window.__chaveEnvio = null;
@@ -809,7 +809,7 @@ function abrirSacola() {
       history.pushState(null, "", `?pedido=${res.id}`);
       acompanhar(res.id);
     } catch (e) {
-      erro.textContent = e.message;
+      erro.textContent = erroClaro(e);
       erro.scrollIntoView({ behavior: "smooth", block: "center" });
       btn.disabled = false; btn.firstElementChild.textContent = "Fazer pedido";
     }
@@ -822,7 +822,12 @@ const ICONES = { aguardando_pagamento: "⏳", novo: "📋", preparo: "👨‍�
 async function acompanhar(id) {
   const { data, error } = await sb.rpc("status_pedido", { p_id: id });
   const p = data?.[0];
-  if (error || !p) { $("#app").innerHTML = `<div class="carregando">Pedido não encontrado.<br><br><a href="./">Voltar ao cardápio</a></div>`; return; }
+  if (error) { // internet falhou: mantém a tela e tenta de novo (antes aparecia "Pedido não encontrado")
+    clearTimeout(timer); timer = setTimeout(() => acompanhar(id), 5000);
+    if (!document.querySelector(".acomp")) $("#app").innerHTML = `<div class="carregando">Sem internet. Buscando seu pedido de novo…</div>`;
+    return;
+  }
+  if (!p) { $("#app").innerHTML = `<div class="carregando">Pedido não encontrado.<br><br><a href="./">Voltar ao cardápio</a></div>`; return; }
   const chave = p.status + "|" + p.pagamento_status + "|" + p.avaliado;
   clearTimeout(timer);
   if (chave !== ultimoEstado) {
@@ -904,9 +909,18 @@ if (await carregar()) {
   if (pid) acompanhar(pid); else desenhar();
   // reconfere se a loja abriu/fechou a cada 2 minutos
   setInterval(async () => {
-    const { data } = await sb.rpc("loja_aberta_agora");
+    const { data, error } = await sb.rpc("loja_aberta_agora");
+    if (error) return; // soluço da internet não pode "fechar" a loja
     if (!!data !== aberta && !document.querySelector(".acomp") && !document.querySelector(".fundo-modal")) { aberta = !!data; desenhar(); }
   }, 120000);
+  // cliente que volta para a aba depois de um tempo: atualiza preços, esgotados e horário
+  let saiuEm = 0;
+  document.addEventListener("visibilitychange", async () => {
+    if (document.hidden) { saiuEm = Date.now(); return; }
+    if (!saiuEm || Date.now() - saiuEm < 5 * 60000 || document.querySelector(".acomp") || document.querySelector(".fundo-modal")) return;
+    const d = await buscarDados(); if (!d || document.querySelector(".acomp") || document.querySelector(".fundo-modal")) return;
+    gravar("cacheCardapio", d); aplicar(d); desenhar();
+  });
 }
 </script>
 </body>

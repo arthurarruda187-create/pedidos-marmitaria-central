@@ -218,6 +218,10 @@
   .toast.erro { background: #450a0a; }
   .toast.saindo { opacity: 0; transform: translateY(8px); transition: all .3s; }
   @keyframes toastEntra { from { transform: translateY(10px); opacity: 0; } }
+  #faixaAlertas { position: sticky; top: 0; z-index: 30; }
+  .faixa-alerta { background: #b91c1c; color: #fff; padding: .7rem 1rem; font-weight: 500; border-bottom: 1px solid rgba(255,255,255,.25); }
+  .faixa-alerta.aviso { background: #fde68a; color: #78350f; }
+  .faixa-alerta a { color: inherit; font-weight: 700; }
   .aviso-som { background: #fef3c7; color: #92400e; border-radius: 12px; padding: .7rem 1rem; margin-bottom: 1rem; display: flex; align-items: center; justify-content: space-between; gap: 1rem; }
 .campo.curto{width:82px;display:inline-block;padding:.45rem .5rem}
 #tabB tr.inativo td{opacity:.5}
@@ -336,11 +340,13 @@ code{background:#f4f4f5;padding:0 .3rem;border-radius:4px;font-size:.85em}
 </head>
 <body>
 
+<div id="faixaAlertas"></div>
 <div id="telaLogin" class="login oculto">
   <h1 style="margin-bottom:.3rem">Painel da loja</h1>
   <p class="muted" style="margin-top:0">Entre com o e-mail e a senha de administrador.</p>
   <label class="rot">E-mail</label><input class="campo" id="lEmail" type="email" autocomplete="username">
   <label class="rot">Senha</label><input class="campo" id="lSenha" type="password" autocomplete="current-password">
+  <label class="check" style="font-size:.85rem"><input type="checkbox" id="lVer">Mostrar senha</label>
   <div class="erro" id="lErro"></div>
   <button class="btn bloco" id="lEntrar" style="margin-top:.4rem;padding:.8rem">Entrar</button>
 </div>
@@ -384,6 +390,34 @@ code{background:#f4f4f5;padding:0 .3rem;border-radius:4px;font-size:.85em}
 </div>
 <div id="modais"></div>
 
+<div class="login oculto" id="telaEspera" style="text-align:center"><div style="font-size:2.4rem">📡</div><h2 style="margin:.4rem 0">Conectando…</h2>
+  <p class="muted" id="esperaTxt"></p><button class="btn bloco" id="esperaJa">Tentar agora</button></div>
+<div id="naoAbriu" class="login" style="display:none;text-align:center"><div style="font-size:2.4rem">🔧</div><h2 style="margin:.4rem 0">O painel não abriu</h2>
+  <p class="muted">Vou tentar de novo sozinho em alguns segundos. Se não resolver, toque em <b>Reparar</b> (não apaga nada: nem login, nem configuração da impressora).</p>
+  <button class="btn bloco" id="naRecarregar">Tentar de novo</button><button class="btn sec bloco" id="naReparar" style="margin-top:.5rem">Reparar o painel</button></div>
+<script>
+// Plano B: se o programa do painel não carregar (arquivo faltando, erro na abertura), mostra o que fazer em vez de tela branca
+(function () {
+  function el(i) { return document.getElementById(i); }
+  function mostrar() {
+    if (window.__abriu) return;
+    el("telaLogin").classList.add("oculto"); el("app").classList.add("oculto"); el("naoAbriu").style.display = "block";
+    setTimeout(function () { if (!window.__abriu) location.reload(); }, 25000);
+  }
+  function reparar() {
+    var fim = function () { location.replace("painel.html?semcache=" + Date.now()); };
+    var p = [];
+    try { if (window.caches) p.push(caches.keys().then(function (k) { return Promise.all(k.map(function (x) { return caches.delete(x); })); })); } catch (e) {}
+    try { if (navigator.serviceWorker) p.push(navigator.serviceWorker.getRegistrations().then(function (r) { return Promise.all(r.map(function (x) { return x.unregister(); })); })); } catch (e) {}
+    Promise.all(p).then(fim, fim); setTimeout(fim, 4000);
+  }
+  el("naRecarregar").onclick = function () { location.reload(); };
+  el("naReparar").onclick = reparar;
+  window.addEventListener("error", function (e) { if (!window.__abriu && e.target && e.target.tagName === "SCRIPT") mostrar(); }, true);
+  window.addEventListener("error", function (e) { if (!window.__abriu && e.message) setTimeout(mostrar, 1500); });
+  setTimeout(mostrar, 30000);
+})();
+</script>
 <script type="module" src="painel.js"></script>
 </body>
 </html>

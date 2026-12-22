@@ -9,8 +9,19 @@ export const rodandoComoApp = () =>
   matchMedia("(display-mode: standalone)").matches || matchMedia("(display-mode: fullscreen)").matches || navigator.standalone === true;
 const ehIOS = () => /iphone|ipad|ipod/i.test(navigator.userAgent) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
+// Atualização: procura versão nova a cada 15 min (o painel fica dias aberto) e avisa a página quando ela já está instalada.
+// A versão nova só entra inteira (sw.js confere arquivo por arquivo), então nunca mistura arquivo velho com novo.
+let aoTerVersaoNova = null, temVersaoNova = false;
+export function quandoTiverVersaoNova(f) { aoTerVersaoNova = f; if (temVersaoNova) f(); }
 if ("serviceWorker" in navigator) {
-  addEventListener("load", () => navigator.serviceWorker.register("./sw.js").catch(() => {}));
+  const jaTinha = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.addEventListener("controllerchange", () => { if (!jaTinha || temVersaoNova) return; temVersaoNova = true; aoTerVersaoNova?.(); });
+  const registrar = () => navigator.serviceWorker.register("./sw.js").then((reg) => {
+    const procurar = () => { if (navigator.onLine !== false) reg.update().catch(() => {}); };
+    setInterval(procurar, 15 * 60000);
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) procurar(); });
+  }).catch(() => {});
+  if (document.readyState === "complete") registrar(); else addEventListener("load", registrar);
 }
 addEventListener("beforeinstallprompt", (e) => { e.preventDefault(); pedidoInstalacao = e; atualizar(); });
 addEventListener("appinstalled", () => { pedidoInstalacao = null; atualizar(); });

@@ -1,6 +1,6 @@
 import { sb, SUPABASE_URL, SUPABASE_ANON_KEY, brl, esc, $, NOMES_PAGAMENTO, NOMES_PAG_STATUS, NOMES_STATUS, DIAS,
-  foneWhats, foneBonito, textoPedido, precoEfetivo, precoAPartir, CANAIS, APPS_DELIVERY, taxaDoBairro, kmBonito, carregarRuas, buscarRuas, MSG_WHATS_PADRAO, MSG_WHATS_ROTULO , kmLinhaReta, carregarLeaflet, desenharRaios, CORES_FAIXA, CSS_MAPA, taxaPorFaixa} from "./comum.js";
-import { ligarBotaoInstalar, manterTelaAcesa } from "./app.js";
+  foneWhats, foneBonito, textoPedido, precoEfetivo, precoAPartir, CANAIS, APPS_DELIVERY, taxaDoBairro, kmBonito, carregarRuas, buscarRuas, MSG_WHATS_PADRAO, MSG_WHATS_ROTULO , kmLinhaReta, carregarLeaflet, desenharRaios, CORES_FAIXA, CSS_MAPA, taxaPorFaixa, buscarNet, ehErroDeRede, erroClaro, novoId } from "./comum.js";
+import { ligarBotaoInstalar, manterTelaAcesa, quandoTiverVersaoNova, rodandoComoApp } from "./app.js";
 
 // ======================================================================
 // Estado
@@ -21,34 +21,100 @@ const num = (v) => Number(v || 0);
 // ======================================================================
 // Login
 // ======================================================================
+let logado = false, saindo = false, tentativaIni = 0, tIni = null, iniciando = false;
+const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+// Falta de internet NUNCA derruba o login: espera a conexão voltar e entra sozinho
+// (ex.: o PC liga e o painel abre antes do Wi-Fi conectar).
 async function iniciar() {
-  const { data: { session } } = await sb.auth.getSession();
-  if (!session) return mostrarLogin();
-  const { data: admin } = await sb.rpc("is_admin");
-  if (!admin) { await sb.auth.signOut(); return mostrarLogin("Este usuário não é administrador da loja."); }
-  $("#emailLogado").textContent = session.user?.email || "";
-  $("#telaLogin").classList.add("oculto");
-  $("#app").classList.remove("oculto");
-  $("#linkCardapio").href = enderecoSite();
-  ligarBotaoInstalar($("#btnInstalar"), "o Painel da Loja");
-  await Promise.all([carregarLoja(), carregarEntregadores()]);
-  await carregarPedidos();
-  assinarTempoReal();
-  irPara(location.hash.slice(1) || "pedidos");
+  if (iniciando) return;
+  iniciando = true; clearTimeout(tIni);
+  const demora = setTimeout(() => { if (!logado && $("#telaLogin").classList.contains("oculto")) { abriu(); $("#esperaTxt").textContent = "Falando com o sistema…"; $("#telaEspera").classList.remove("oculto"); } }, 2500);
+  try {
+    const { data, error } = await sb.auth.getSession();
+    const session = data?.session;
+    if (error && ehErroDeRede(error)) return esperarInternet();
+    if (!session) return mostrarLogin();
+    const { data: admin, error: eAdm } = await sb.rpc("is_admin");
+    if (eAdm) {
+      if (tentativaIni === 1) await sb.auth.refreshSession().catch(() => {}); // pode ser só o login vencido
+      return esperarInternet();
+    }
+    if (!admin) { saindo = true; await sb.auth.signOut({ scope: "local" }); saindo = false; return mostrarLogin("Este usuário não é administrador da loja."); }
+    if (!(await carregarLoja())) return esperarInternet();
+    await carregarEntregadores();
+    tentativaIni = 0; logado = true; ultimoContato = Date.now();
+    abriu();
+    $("#emailLogado").textContent = session.user?.email || "";
+    $("#telaEspera")?.classList.add("oculto");
+    $("#telaLogin").classList.add("oculto");
+    $("#app").classList.remove("oculto");
+    $("#linkCardapio").href = enderecoSite();
+    ligarBotaoInstalar($("#btnInstalar"), "o Painel da Loja");
+    await carregarPedidos();
+    assinarTempoReal();
+    irPara(location.hash.slice(1) || "pedidos");
+    retomarSom();
+    navigator.storage?.persist?.().catch(() => {}); // pede ao navegador para não limpar o login e a configuração da impressora
+    lembrarImpressao();
+  } catch (e) { registrarErro("abrir o painel", e); esperarInternet(); }
+  finally { clearTimeout(demora); iniciando = false; }
 }
+/** O sistema responde? (consulta mínima, sem login) */
+async function servidorResponde() {
+  try { return (await buscarNet(`${SUPABASE_URL}/auth/v1/health`, { headers: { apikey: SUPABASE_ANON_KEY }, cache: "no-store" }, 6000)).ok; } catch { return false; }
+}
+// Depois de uma falha, a biblioteca de login fica um tempo sem tentar de novo: assim que o sistema responde, reabre a página limpa
+async function tentarDeNovo() {
+  clearTimeout(tIni);
+  if (iniciando) return;
+  if (await servidorResponde()) return location.reload();
+  esperarInternet();
+}
+// avisa a página que o programa carregou (senão ela mostra "O painel não abriu" com o botão Reparar)
+function abriu() { window.__abriu = true; const n = $("#naoAbriu"); if (n) n.style.display = "none"; }
+function esperarInternet() {
+  abriu();
+  tentativaIni++;
+  const seg = Math.min(15, 2 + tentativaIni * 2);
+  $("#telaLogin").classList.add("oculto"); $("#app").classList.add("oculto");
+  $("#telaEspera").classList.remove("oculto");
+  $("#esperaTxt").textContent = navigator.onLine === false ? "Este aparelho está sem internet. Assim que ela voltar, o painel abre sozinho." : `Não consegui falar com o sistema. Tentando de novo em ${seg} s… (tentativa ${tentativaIni})`;
+  clearTimeout(tIni); tIni = setTimeout(tentarDeNovo, seg * 1000);
+}
+$("#esperaJa").onclick = () => tentarDeNovo();
+addEventListener("online", () => { if (!logado && !$("#telaEspera").classList.contains("oculto")) tentarDeNovo(); });
 function mostrarLogin(msg = "") {
+  abriu();
+  logado = false; [...alertas.keys()].forEach((k) => alerta(k, null));
+  $("#telaEspera")?.classList.add("oculto");
   $("#app").classList.add("oculto");
   $("#telaLogin").classList.remove("oculto");
   $("#lErro").textContent = msg;
 }
+// o login caiu no meio do dia (senha trocada, sessão encerrada): avisa alto em vez de ficar com a tela parada sem pedidos
+sb.auth.onAuthStateChange((ev) => {
+  if (ev !== "SIGNED_OUT" || !logado || saindo) return;
+  setTimeout(() => { mostrarLogin("O login deste aparelho foi encerrado. Entre de novo para continuar recebendo os pedidos."); bip(); setTimeout(bip, 1500); }, 0);
+});
 $("#lEntrar").onclick = async () => {
+  const b = $("#lEntrar"), email = $("#lEmail").value.replace(/\s/g, "").toLowerCase(), senha = $("#lSenha").value;
   $("#lErro").textContent = "";
-  const { error } = await sb.auth.signInWithPassword({ email: $("#lEmail").value.trim(), password: $("#lSenha").value });
-  if (error) { $("#lErro").textContent = "E-mail ou senha incorretos."; return; }
-  iniciar();
+  if (!email || !senha) return $("#lErro").textContent = "Preencha o e-mail e a senha.";
+  b.disabled = true; b.textContent = "Entrando…";
+  try {
+    const { error } = await sb.auth.signInWithPassword({ email, password: senha });
+    if (!error) return void iniciar();
+    $("#lErro").textContent = ehErroDeRede(error) || error.status >= 500 ? "Não consegui falar com o sistema. Confira a internet e tente de novo — a senha pode estar certa."
+      : error.status === 429 ? "Muitas tentativas seguidas. Espere 1 minuto e tente de novo."
+      : error.code === "email_not_confirmed" ? "Este e-mail ainda não foi confirmado."
+      : `E-mail ou senha não conferem. Você digitou: ${email} — confira letra por letra e toque em "Mostrar senha".`;
+  } catch (e) { $("#lErro").textContent = erroClaro(e); }
+  finally { b.disabled = false; b.textContent = "Entrar"; }
 };
+$("#lVer").onchange = () => { $("#lSenha").type = $("#lVer").checked ? "text" : "password"; };
 $("#lSenha").onkeydown = (e) => { if (e.key === "Enter") $("#lEntrar").click(); };
-$("#sair").onclick = async () => { await sb.auth.signOut(); location.reload(); };
+// "local" = sai só deste aparelho (sem isso, sair no celular derrubava o login do computador da loja também)
+$("#sair").onclick = async () => { saindo = true; await sb.auth.signOut({ scope: "local" }).catch(() => {}); location.reload(); };
 $("#trocarSenha").onclick = async () => {
   const r = await formulario({ titulo: "Trocar senha", texto: "Escolha uma senha nova para entrar no painel (mínimo 8 caracteres).",
     campos: [{ nome: "nova", rotulo: "Senha nova", tipo: "password" }, { nome: "repetir", rotulo: "Repita a senha nova", tipo: "password" }], botao: "Trocar senha" });
@@ -201,8 +267,9 @@ async function buscarTodos(montar) {
 // Loja aberta / som
 // ======================================================================
 async function carregarLoja() {
-  const [{ data }, { data: ab }] = await Promise.all([sb.from("loja").select("*").eq("id", 1).single(), sb.rpc("loja_aberta_agora")]);
-  loja = data; abertaAgora = !!ab;
+  const [{ data }, { data: ab, error: eAb }] = await Promise.all([sb.from("loja").select("*").eq("id", 1).single(), sb.rpc("loja_aberta_agora")]);
+  if (!data) return false; // sem internet: continua com os dados que já tem (antes isso apagava a loja da memória e parava tudo)
+  loja = data; if (!eAb) abertaAgora = !!ab;
   $("#mNome").textContent = loja.nome;
   $("#mLogo").style.cssText = imgCss(loja.logo_url);
   $("#mLogo").textContent = loja.logo_url ? "" : (loja.nome || "?")[0];
@@ -211,6 +278,7 @@ async function carregarLoja() {
   ch.classList.toggle("on", abertaAgora);
   ch.querySelector("span").textContent = abertaAgora ? "Loja aberta" : "Loja fechada";
   ch.querySelector("small").textContent = !loja.aberta ? "pausada manualmente" : loja.horario_automatico ? "horário automático" : "clique para fechar";
+  return true;
 }
 $("#chaveAberta").onclick = async () => {
   const nova = !loja.aberta;
@@ -220,11 +288,12 @@ $("#chaveAberta").onclick = async () => {
   await carregarLoja();
   aviso(nova ? "Loja reaberta" : "Loja pausada", "ok");
 };
-setInterval(carregarLoja, 60000);
+setInterval(() => { if (logado) carregarLoja().catch(() => {}); }, 60000);
 
 function bip() {
   if (!somAtivo) return;
   audio ??= new AudioContext();
+  if (audio.state !== "running") audio.resume().catch(() => {});
   const t = audio.currentTime;
   for (const [i, f] of [[0, 880], [0.18, 1175], [0.36, 880], [0.54, 1175]]) {
     const o = audio.createOscillator(), g = audio.createGain();
@@ -236,6 +305,7 @@ function bip() {
 function ligarSom(v) {
   somAtivo = v;
   if (somAtivo) { audio ??= new AudioContext(); audio.resume(); bip(); }
+  try { localStorage.setItem("som", v ? "1" : "0"); } catch {}
   manterTelaAcesa(somAtivo); // com a campainha ligada, a tela do celular/tablet não apaga
   const ch = $("#chaveSom");
   ch.classList.toggle("on", somAtivo);
@@ -244,7 +314,16 @@ function ligarSom(v) {
   if (aba === "pedidos") telaPedidos();
 }
 $("#chaveSom").onclick = () => ligarSom(!somAtivo);
+// a campainha volta ligada sozinha quando o painel reabre; se o navegador exigir um toque, o primeiro clique libera
+function retomarSom() {
+  let v = null; try { v = localStorage.getItem("som"); } catch {}
+  if (v !== "1" || somAtivo) return;
+  ligarSom(true);
+  const solta = () => { audio?.resume().catch(() => {}); if (aba === "pedidos") setTimeout(telaPedidos, 200); };
+  setTimeout(() => { if (audio?.state === "running") return; addEventListener("pointerdown", solta, { once: true }); addEventListener("keydown", solta, { once: true }); if (aba === "pedidos") telaPedidos(); }, 600);
+}
 setInterval(() => {
+  if (!logado) return;
   const novos = [...pedidos.values()].filter((p) => p.status === "novo" && !agendadoLonge(p)).length;
   if (novos) bip();
   document.title = novos ? `(${novos}) NOVO PEDIDO` : "Painel da loja";
@@ -255,39 +334,150 @@ setInterval(() => {
 // Pedidos (tempo real)
 // ======================================================================
 let ultimaCarga = null; // maior atualizado_em já recebido (para buscar só o que mudou)
+const guardar = (p) => { const ant = pedidos.get(p.id); pedidos.set(p.id, p); if (!ultimaCarga || p.atualizado_em > ultimaCarga) ultimaCarga = p.atualizado_em; return !ant || ant.atualizado_em !== p.atualizado_em; };
 async function carregarPedidos() {
+  if (!logado) return;
   const [a, h] = await Promise.all([
     sb.from("pedidos").select("*").in("status", ["aguardando_pagamento", "novo", "preparo", "pronto", "saiu"]).order("criado_em").limit(500),
     sb.from("pedidos").select("*").gte("criado_em", hoje0().toISOString()).order("criado_em").limit(1000),
   ]);
-  if (a.error || h.error) return; // sem internet: mantém o que já está na tela
-  pedidos = new Map();
-  for (const p of [...(a.data || []), ...(h.data || [])]) { pedidos.set(p.id, p); if (!ultimaCarga || p.atualizado_em > ultimaCarga) ultimaCarga = p.atualizado_em; }
+  if (a.error || h.error || !logado) return; // sem internet: mantém o que já está na tela
+  if (!a.data.length && !h.data.length && pedidos.size && !(await sb.auth.getSession()).data?.session) return; // login caiu: não apaga a tela
+  marcarContato();
+  pedidos = new Map(); ultimaCompleta = Date.now();
+  for (const p of [...a.data, ...h.data]) guardar(p);
   if (aba === "pedidos") telaPedidos();
   autoImprimir();
 }
-let conexao = "";
+let conexao = "", ultimaCompleta = 0;
 let colMovel = null, colMovelVisto = 0; // aba de coluna escolhida no celular
-function assinarTempoReal() {
-  sb.channel("pedidos")
+let canal = null, tCanal = null, falhasCanal = 0, vigiando = false;
+function ligarCanal() {
+  clearTimeout(tCanal);
+  const velho = canal; canal = null;
+  if (velho) sb.removeChannel(velho).catch(() => {});
+  const meu = sb.channel("pedidos-" + novoId().slice(0, 8));
+  canal = meu;
+  meu
     .on("postgres_changes", { event: "*", schema: "public", table: "pedidos" }, (msg) => {
       if (msg.eventType === "DELETE") pedidos.delete(msg.old.id);
-      else { pedidos.set(msg.new.id, msg.new); if (!ultimaCarga || msg.new.atualizado_em > ultimaCarga) ultimaCarga = msg.new.atualizado_em; }
+      else if (!msg.new?.id || msg.errors?.length) return void conferirMudancas(); // aviso incompleto (pedido muito grande): busca por fora
+      else { const ant = pedidos.get(msg.new.id); if (ant && ant.atualizado_em > msg.new.atualizado_em) return; guardar(msg.new); }
+      marcarContato();
       if (aba === "pedidos") telaPedidos();
       autoImprimir();
     })
-    .subscribe((st) => { conexao = st; if (st === "SUBSCRIBED") carregarPedidos(); else if (aba === "pedidos") telaPedidos(); });
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) carregarPedidos(); });
-  // conferência leve a cada 20 s: só os pedidos que mudaram (economiza a franquia de dados do Supabase)
-  setInterval(async () => {
-    if (!ultimaCarga) return carregarPedidos();
-    const { data, error } = await sb.from("pedidos").select("*").gt("atualizado_em", ultimaCarga).order("atualizado_em").limit(200);
-    if (error || !data?.length) return;
-    for (const p of data) { pedidos.set(p.id, p); if (p.atualizado_em > ultimaCarga) ultimaCarga = p.atualizado_em; }
-    if (aba === "pedidos") telaPedidos();
-    autoImprimir();
-  }, 20000);
+    .subscribe((st) => {
+      if (canal !== meu) return; // aviso de um canal antigo
+      conexao = st;
+      if (st === "SUBSCRIBED") { falhasCanal = 0; clearTimeout(tCanal); carregarPedidos(); return; }
+      if (aba === "pedidos") telaPedidos();
+      // caiu: refaz a ligação sozinho (5 s, 10 s, 20 s… até 1 min)
+      clearTimeout(tCanal); tCanal = setTimeout(() => { if (logado) ligarCanal(); }, Math.min(60000, 5000 * 2 ** falhasCanal++));
+    });
 }
+let conferindo = false;
+async function conferirMudancas() {
+  if (!logado || conferindo) return;
+  conferindo = true;
+  try {
+    if (!ultimaCarga || Date.now() - ultimaCompleta > 30 * 60000) return await carregarPedidos();
+    // volta 30 s para trás: pedido gravado ao mesmo tempo que outro não escapa
+    const desde = new Date(new Date(ultimaCarga).getTime() - 30000).toISOString();
+    const { data, error } = await sb.from("pedidos").select("*").gte("atualizado_em", desde).order("atualizado_em").limit(200);
+    if (error) return;
+    if (!data.length && !(await sb.auth.getSession()).data?.session) return; // sem login válido o banco responde "vazio": não conta como conexão boa
+    marcarContato();
+    if (data.map(guardar).some(Boolean) && aba === "pedidos") telaPedidos();
+    autoImprimir();
+  } finally { conferindo = false; }
+}
+function assinarTempoReal() {
+  ligarCanal();
+  if (vigiando) return; // entrou de novo na mesma janela: os relógios abaixo já estão rodando
+  vigiando = true;
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) conferirMudancas(); });
+  addEventListener("online", () => { conferirMudancas(); if (conexao !== "SUBSCRIBED") ligarCanal(); });
+  // rede de segurança a cada 20 s: só os pedidos que mudaram (economiza a franquia de dados do Supabase)
+  setInterval(conferirMudancas, 20000);
+  setInterval(vigiarConexao, 5000);
+  setTimeout(vigiarSistema, 20000); setInterval(vigiarSistema, 3 * 60000);
+}
+
+// ----------------------------------------------------------------------
+// Vigia: avisa na tela quando alguma peça para (internet, apps, WhatsApp, impressão)
+// ----------------------------------------------------------------------
+let ultimoContato = Date.now(), ultimoBipQueda = 0;
+function marcarContato() { ultimoContato = Date.now(); alerta("internet", null); }
+const alertas = new Map();
+/** Faixa fixa no topo. html = null tira o aviso. */
+function alerta(chave, html, tipo = "erro") {
+  if (html == null ? !alertas.delete(chave) : alertas.get(chave)?.html === html) return;
+  if (html != null) alertas.set(chave, { html, tipo });
+  const cx = $("#faixaAlertas"); if (!cx) return;
+  cx.innerHTML = [...alertas].map(([k, a]) => `<div class="faixa-alerta ${a.tipo}" data-alerta="${k}"><span>${a.html}</span></div>`).join("");
+}
+function vigiarConexao() {
+  if (!logado) return;
+  const seg = (Date.now() - ultimoContato) / 1000;
+  if (seg < 65) return;
+  const min = Math.max(1, Math.floor(seg / 60));
+  alerta("internet", `📡 <b>Sem conexão há ${min} min.</b> Pedidos novos não vão aparecer nem imprimir até a internet voltar. Confira o Wi-Fi/cabo — o painel volta sozinho.`);
+  if (seg > 120 && Date.now() - ultimoBipQueda > 60000) { ultimoBipQueda = Date.now(); bip(); }
+  // o sistema responde mas este painel não consegue se atualizar há 3 min: reabre sozinho
+  if (seg > 180 && Date.now() - ultimaCura > 60000 && !pdv.itens.length && !$(".fundo-modal")) {
+    ultimaCura = Date.now();
+    servidorResponde().then((sim) => { if (sim && Date.now() - ultimoContato > 180000) location.reload(); });
+  }
+}
+let ultimaCura = 0;
+let sincPedida = 0;
+async function vigiarSistema() {
+  if (!logado || Date.now() - ultimoContato > 60000) return; // sem internet: o outro aviso já cobre
+  try {
+    const { data: apps, error } = await sb.from("integracoes").select("plataforma,ativo,ultimo_sync,ultimo_erro").eq("ativo", true);
+    if (!error) {
+      const parados = (apps || []).filter((a) => a.ultimo_sync && Date.now() - new Date(a.ultimo_sync) > 5 * 60000);
+      const nomes = parados.map((a) => CANAIS[a.plataforma]?.nome || a.plataforma).join(", ");
+      alerta("apps", parados.length ? `📲 <b>${esc(nomes)}</b> sem resposta desde ${hora(parados.map((a) => a.ultimo_sync).sort()[0])}. Fique com o app da loja aberto até normalizar. <a href="#apps">Ver detalhes</a>` : null);
+      // o agendador do banco parou para todos: o próprio painel pede a busca de pedidos
+      if (apps?.length && parados.length === apps.length && Date.now() - sincPedida > 60000) { sincPedida = Date.now(); chamarIntegracao({ acao: "sincronizar" }).catch(() => {}); }
+    }
+    if (loja?.whatsapp_auto) {
+      const { data: ms } = await sb.from("mensagens_whatsapp").select("ok,erro,criado_em").gte("criado_em", new Date(Date.now() - 2 * 3600000).toISOString()).order("criado_em", { ascending: false }).limit(4);
+      const ruins = (ms || []).filter((m) => m.ok === false && !/não tem WhatsApp/i.test(m.erro || ""));
+      alerta("whats", ms?.length >= 3 && ruins.length === ms.length ? `💬 <b>O WhatsApp automático não está enviando.</b> Confira se o PC do WhatsApp está ligado. <a href="#whatsapp">Ver detalhes</a>` : null, "aviso");
+    }
+  } catch { /* tenta de novo na próxima */ }
+}
+async function chamarIntegracao(corpo) {
+  const { data } = await sb.auth.getSession();
+  return buscarNet(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${data.session?.access_token}` }, body: JSON.stringify(corpo) }, 60000);
+}
+
+// Erros da tela ficam gravados no banco (sem dados de cliente) para achar a causa depois
+const errosVistos = new Map();
+function registrarErro(onde, e) {
+  try {
+    const msg = String(e?.stack || e?.message || e).slice(0, 900), k = onde + msg.slice(0, 120);
+    if (!logado || ehErroDeRede(e) || Date.now() - (errosVistos.get(k) || 0) < 600000) return;
+    errosVistos.set(k, Date.now());
+    sb.from("erros_app").insert({ onde: String(onde).slice(0, 100), mensagem: msg, aparelho: navigator.userAgent.slice(0, 200) }).then(() => {}, () => {});
+  } catch { /* nunca atrapalha */ }
+}
+addEventListener("error", (e) => { if (e.error) registrarErro("tela", e.error); });
+addEventListener("unhandledrejection", (e) => registrarErro("tela", e.reason));
+
+// Versão nova instalada: troca sozinho quando ninguém está usando (sem pedido sendo lançado, sem janela aberta, sem impressão na fila)
+let ultimoToque = Date.now();
+for (const ev of ["pointerdown", "keydown"]) addEventListener(ev, () => { ultimoToque = Date.now(); }, true);
+quandoTiverVersaoNova(() => {
+  const t = setInterval(() => {
+    const ocupado = $(".fundo-modal") || imprimindo || filaImp.length || pdv.itens.length || pdv.editando || ["cardapio", "loja", "entrega", "whatsapp", "apps", "cupons"].includes(aba)
+      || Date.now() - ultimoToque < 45000 || (logado && Date.now() - ultimoContato > 30000);
+    if (!ocupado) { clearInterval(t); location.reload(); }
+  }, 5000);
+});
 
 async function carregarEntregadores() {
   const { data } = await sb.from("entregadores").select("*").order("nome");
@@ -467,6 +657,7 @@ function cardPedido(p) {
   const ent = entregadores.find((e) => e.id === p.entregador_id);
   return `<div class="card ${p.status === "novo" ? "piscar" : ""}" data-id="${p.id}">
     <div class="topo"><b>#${p.numero}</b><span style="display:flex;gap:.3rem;align-items:center">${seloCanal(p)}<span class="muted">${hora(p.criado_em)}</span>${["novo", "preparo", "pronto", "saiu"].includes(p.status) ? `<span class="tempo" data-desde="${p.criado_em}" data-st="${p.status}"></span>` : ""}</span></div>
+    ${faltaImprimir(p) ? `<div class="linha"><span class="badge perigo">🖨 ainda não saiu na impressora</span></div>` : ""}
     ${p.agendado_para ? `<div class="linha"><span class="badge-agenda">📅 Agendado: ${textoAgenda(p.agendado_para)}</span></div>` : ""}
     <div class="linha"><b>${esc(p.cliente_nome)}</b>${p.cliente_telefone ? ` · ${esc(foneBonito(p.cliente_telefone))}` : ""}</div>
     ${p.empresa ? `<div class="linha">🏢 <b>${esc(p.empresa)}</b></div>` : ""}
@@ -506,7 +697,24 @@ const casaBusca = (p, t) => {
   return sem(p.cliente_nome).includes(tt) || (dig.length >= 4 && String(p.cliente_telefone || "").includes(dig)) || sem(p.id_externo) === tt
     || sem(p.endereco).includes(tt) || (p.itens || []).some((it) => sem(it.nome).includes(tt));
 };
+// não redesenha enquanto a pessoa está clicando ou com a lista de entregador aberta (o clique se perdia)
+let apertando = 0, redesenhar = null;
+addEventListener("pointerdown", () => { apertando = Date.now(); }, true);
+for (const ev of ["pointerup", "pointercancel"]) addEventListener(ev, () => { setTimeout(() => { apertando = 0; }, 0); }, true);
 function telaPedidos() {
+  const lista = document.activeElement;
+  if ((apertando && Date.now() - apertando < 1500) || (lista?.matches?.("select[data-entregador]") && Date.now() - ultimoToque < 20000)) {
+    clearTimeout(redesenhar); redesenhar = setTimeout(() => { if (aba === "pedidos") telaPedidos(); }, 400); return;
+  }
+  clearTimeout(redesenhar);
+  desenharPedidos();
+}
+// um pedido com dado estranho não pode derrubar o quadro inteiro
+function cardSeguro(p) {
+  try { return cardPedido(p); }
+  catch (e) { registrarErro("cartão do pedido", e); return `<div class="card" data-id="${esc(p.id)}"><div class="topo"><b>#${esc(p.numero)}</b></div><div class="linha"><b>${esc(p.cliente_nome)}</b></div><div class="acoes"><button class="btn sec peq" data-acao="imprimir">🖨 Imprimir</button></div></div>`; }
+}
+function desenharPedidos() {
   const focoBusca = document.activeElement?.id === "pedBusca" ? document.activeElement.selectionStart : null;
   const lista = [...pedidos.values()].filter((p) => casaBusca(p, buscaPed)).sort((a, b) => (a.agendado_para || a.criado_em).localeCompare(b.agendado_para || b.criado_em));
   const de = (...st) => lista.filter((p) => st.includes(p.status));
@@ -523,7 +731,7 @@ function telaPedidos() {
   if (!novos.length) colMovelVisto = 0;
   let nCol = -1;
   const col = (titulo, cor, arr) => `<div class="coluna ${++nCol === colMovel ? "vis" : ""}"><h3><span class="ponto" style="background:${cor}"></span>${titulo}<span class="n">${arr.length}</span></h3>
-    ${arr.map(cardPedido).join("") || `<p class="vazio">Nenhum pedido</p>`}</div>`;
+    ${arr.map(cardSeguro).join("") || `<p class="vazio">Nenhum pedido</p>`}</div>`;
   C().innerHTML = `
     <div class="topo-pag">${botaoMenu()}<h1>Pedidos</h1>
       <div class="resumo-dia">
@@ -538,6 +746,7 @@ function telaPedidos() {
     <div class="busca-ped"><input class="campo" id="pedBusca" placeholder="🔎 Pesquisar pedido: nº, nome, telefone, endereço ou produto" value="${esc(buscaPed)}" autocomplete="off">
       ${buscaPed ? `<button class="btn sec peq" id="pedBuscaLimpa">× limpar</button><button class="btn sec peq" id="pedBuscaTodos">Procurar em todos os dias →</button>` : ""}</div>
     ${buscaPed ? `<p class="muted" style="margin:.2rem 0 .6rem">Mostrando só os pedidos de hoje que combinam com "<b>${esc(buscaPed)}</b>".</p>` : ""}
+    ${somAtivo && audio && audio.state !== "running" ? `<div class="aviso-som"><span>🔔 Clique em qualquer lugar da tela para liberar o som da campainha.</span></div>` : ""}
     ${!somAtivo ? `<div class="aviso-som"><span>🔔 O som de novos pedidos está desligado.</span><button class="btn peq" id="ligaSom">Ligar campainha</button></div>` : ""}
     <div class="abas-col">${[["Novos", novos.length, "#dc2626"], ["Em preparo", preparo.length, "#d97706"], ["Prontos", prontos.length, "#16a34a"]]
       .map(([t, n, cor], i) => `<button data-col="${i}" class="${i === colMovel ? "ativo" : ""}"><i style="background:${cor}"></i>${t}<b>${n}</b></button>`).join("")}</div>
@@ -573,6 +782,7 @@ function telaPedidos() {
   C().querySelectorAll(".card [data-acao]").forEach((b) => b.onclick = () => acao(b.dataset.acao, b.closest(".card").dataset.id, b.dataset.para));
   C().querySelectorAll(".card [data-entregador]").forEach((s) => s.onchange = async () => {
     const id = s.closest(".card").dataset.id;
+    s.blur();
     const { data, error } = await sb.from("pedidos").update({ entregador_id: s.value || null }).eq("id", id).select().single();
     if (error) return aviso(error.message, "erro");
     pedidos.set(id, data); telaPedidos();
@@ -753,10 +963,20 @@ function ajustarPapel(w) {
     d.head.appendChild(st);
   } catch { /* se não der para medir, fica o tamanho padrão */ }
 }
-function mandarParaImpressora(w) {
+function mandarParaImpressora(w, auto = false) {
   const imgs = [...w.document.images];
-  Promise.race([Promise.all(imgs.map((i) => i.complete ? 0 : new Promise((ok) => { i.onload = i.onerror = ok; }))), new Promise((ok) => setTimeout(ok, 2500))])
-    .then(() => setTimeout(() => { try { ajustarPapel(w); w.focus(); w.print(); } catch (e) { aviso("Não foi possível imprimir: " + e.message, "erro"); } }, 150));
+  return Promise.race([Promise.all(imgs.map((i) => i.complete ? 0 : new Promise((ok) => { i.onload = i.onerror = ok; }))), new Promise((ok) => setTimeout(ok, 2500))])
+    .then(() => dormir(150)).then(() => {
+      ajustarPapel(w); w.focus();
+      const t0 = Date.now();
+      w.print();
+      const seg = (Date.now() - t0) / 1000;
+      // na impressão direta isso leva 1 a 3 s; se ficou parado é porque abriu uma janela esperando alguém clicar
+      if (auto && seg > 12) {
+        alerta("janela", `🖨 <b>Abriu uma janela de impressão neste computador.</b> Feche este painel e abra pelo atalho <b>Painel Marmitaria</b> da área de trabalho para imprimir direto.`, "aviso");
+        registrarErro("impressão", new Error(`print() ficou ${Math.round(seg)} s parado (janela de impressão aberta?)`));
+      } else if (auto) alerta("janela", null);
+    });
 }
 // Etiquetas: uma por marmita, com o nome de quem vai comer (pedido para empresas)
 function imprimirEtiquetas(p) {
@@ -783,12 +1003,20 @@ function imprimirEtiquetas(p) {
     <div class="rod">${p.empresa ? esc(p.empresa) + " · " : ""}Pedido #${p.numero} · ${k + 1}/${etiquetas.length}</div></div>`).join("")}
   </body></html>`);
   w.document.close();
-  mandarParaImpressora(w);
+  mandarParaImpressora(w).catch((e) => aviso("Não foi possível imprimir: " + e.message, "erro"));
 }
 
-function imprimir(p, { auto = false } = {}) {
-  if (!p) return;
-  marcarImpresso(p.id);
+/** Imprime e só marca como impresso depois que mandou de verdade. Devolve true/false. */
+async function imprimir(p, { auto = false } = {}) {
+  if (!p) return false;
+  try { await montarEImprimir(p, auto); marcarImpresso(p.id); return true; }
+  catch (e) {
+    registrarErro("impressão", e);
+    if (!auto) aviso("Não foi possível imprimir: " + e.message, "erro");
+    return false;
+  }
+}
+async function montarEImprimir(p, auto) {
   const { papel, vias } = confImp();
   const larg = areaUtil(); // área útil em mm
   const w = quadroImpressao(papel);
@@ -837,7 +1065,7 @@ function imprimir(p, { auto = false } = {}) {
     .rodape { text-align: center; font-size: .85em; margin-top: 3mm; }
   </style></head><body>${nomesVia.slice(0, Math.max(1, vias)).map((v) => cupomHtml(p, v)).join("")}</body></html>`);
   w.document.close();
-  mandarParaImpressora(w);
+  await mandarParaImpressora(w, auto);
 }
 
 // Logo em preto e branco pontilhado (dithering), como a impressora térmica imprime
@@ -883,6 +1111,8 @@ function marcarImpresso(id) {
   try { localStorage.setItem("impressos", JSON.stringify([...s].slice(-400))); } catch {}
 }
 let filaImp = [], imprimindo = false;
+const LIMITE_IMP = 90 * 60000; // pedido de até 1h30 atrás ainda sai (PC desligado, sem internet)
+const tentImp = new Map(); // pedido → quantas vezes já tentou
 // pedido que chegou agora (cardápio, mesa, app) — com o aceite automático ele já entra "Em preparo"
 const chegouAgora = (p) => p.canal !== "balcao" && (p.status === "novo" || (p.status === "preparo" && (loja?.aceitar_auto || !!p.api_pedido_id)));
 let avisados = null;
@@ -910,21 +1140,49 @@ function autoImprimir() {
   avisarChegadas();
   const modo = impAuto();
   if (!modo) return;
-  const ja = impressos(), limite = Date.now() - 30 * 60000;
+  const ja = impressos(), limite = Date.now() - LIMITE_IMP;
   for (const p of pedidos.values())
-    if (deveImprimirSozinho(p, modo) && !ja.has(p.id) && new Date(p.criado_em) > limite && !filaImp.includes(p.id)) filaImp.push(p.id);
+    if (deveImprimirSozinho(p, modo) && !ja.has(p.id) && new Date(p.criado_em) > limite && !filaImp.includes(p.id) && imprimindo !== p.id && (tentImp.get(p.id) || 0) < 5) filaImp.push(p.id);
   proximaImpressao();
 }
-function proximaImpressao() {
+// pedido que devia ter saído sozinho e não saiu (aparece no cartão)
+// painel aberto pelo atalho do computador, mas a impressão automática nunca foi configurada nele
+function lembrarImpressao() {
+  let nunca = false; try { nunca = localStorage.getItem("impAuto") === null; } catch {}
+  alerta("semimp", nunca && rodandoComoApp() && /Windows/.test(navigator.userAgent) ? `🖨 A impressão automática ainda não foi ligada neste computador. <a href="#" data-ligar-imp>Ligar agora</a>` : null, "aviso");
+}
+$("#faixaAlertas").addEventListener("click", (e) => { if (e.target.closest("[data-ligar-imp]")) { e.preventDefault(); configurarImpAuto(); } });
+function faltaImprimir(p) {
+  const modo = impAuto();
+  return !!modo && deveImprimirSozinho(p, modo) && Date.now() - new Date(p.criado_em) > 90000 && !impressos().has(p.id);
+}
+// Dois painéis abertos no mesmo computador: só um imprime cada pedido
+async function comTrava(id, f) {
+  if (!navigator.locks) return f();
+  return navigator.locks.request("imprimir-" + id, { ifAvailable: true }, (trava) => trava ? f() : true);
+}
+// A fila nunca trava: aconteça o que acontecer com um pedido, o próximo sai
+async function proximaImpressao() {
   if (imprimindo || !filaImp.length) return;
-  const p = pedidos.get(filaImp.shift()); if (!p) return proximaImpressao();
-  imprimindo = true; imprimir(p, { auto: true });
-  setTimeout(() => { imprimindo = false; proximaImpressao(); }, 4000);
+  const id = filaImp.shift(), p = pedidos.get(id);
+  if (!p || impressos().has(id) || p.status === "cancelado") return proximaImpressao();
+  imprimindo = id;
+  try {
+    const ok = await comTrava(id, async () => { if (impressos().has(id)) return true; const r = await imprimir(p, { auto: true }); if (r) await dormir(1500); return r; });
+    if (!ok) {
+      const n = (tentImp.get(id) || 0) + 1; tentImp.set(id, n);
+      if (n >= 5) { alerta("impressao", `🖨 <b>O pedido #${esc(p.numero)} não saiu na impressora.</b> Confira a impressora e toque em Imprimir no pedido.`); bip(); }
+      else setTimeout(autoImprimir, 5000 * n);
+    } else { tentImp.delete(id); alerta("impressao", null); }
+  } catch (e) { registrarErro("fila de impressão", e); }
+  await dormir(2500);
+  imprimindo = false;
+  proximaImpressao();
 }
 async function configurarImpAuto() {
   const r = await formulario({ titulo: "Impressão", texto: "Vale só para este aparelho (o computador ligado na impressora).", campos: [
     { nome: "modo", rotulo: "Imprimir sozinho", tipo: "select", valor: impAuto(), opcoes: [["", "Desligada"], ["chegar", "Assim que o pedido chegar"], ["aceitar", "Quando eu aceitar o pedido"]],
-      dica: "Para sair direto na impressora (sem a tela de imprimir), abra o painel pelo atalho \"Painel - impressão direta\" e deixe a térmica como impressora padrão do Windows." },
+      dica: "Para sair direto na impressora (sem a tela de imprimir), abra o painel pelo atalho \"Painel Marmitaria\" da área de trabalho e deixe a térmica como impressora padrão do Windows." },
     { nome: "papel", rotulo: "Largura do papel", tipo: "select", valor: confImp().papel, opcoes: [["80", "80 mm (mais comum)"], ["58", "58 mm (bobina pequena)"]] },
     { nome: "vias", rotulo: "Quantas vias", tipo: "select", valor: String(confImp().vias), opcoes: [["1", "1 via"], ["2", "2 vias (cozinha + entregador/caixa)"]] },
     { nome: "recuo", rotulo: "Folga na direita (se cortar o número da direita, aumente)", tipo: "select", valor: confImp().recuo,
@@ -932,6 +1190,7 @@ async function configurarImpAuto() {
     botao: "Salvar", extra: "teste" });
   if (!r) return;
   try { localStorage.setItem("impAuto", r.modo); localStorage.setItem("impPapel", r.papel); localStorage.setItem("impVias", r.vias); localStorage.setItem("impRecuo", r.recuo); } catch {}
+  lembrarImpressao();
   if (r.modo) [...pedidos.values()].forEach((p) => marcarImpresso(p.id)); // não reimprime os que já estão na tela
   aviso("Impressão configurada", "ok");
   const ex = [...pedidos.values()].sort((a, b) => b.criado_em.localeCompare(a.criado_em))[0];
@@ -1201,11 +1460,16 @@ async function telaPdv() {
       taxa_manual: pdv.tipo === "entrega" && taxaManual() != null ? taxaManual() : null,
       ...(pdv.pag === "fiado" && pdv.assinatura ? { assinatura: pdv.assinatura } : {}) };
     try {
-      const { data: { session } } = await sb.auth.getSession();
-      const r = await fetch(`${SUPABASE_URL}/functions/v1/criar-pedido`, { method: "POST",
-        headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify(corpo) });
+      const { data: ses } = await sb.auth.getSession();
+      if (!ses?.session) throw new Error("Sem internet ou login encerrado. Confira a conexão e tente de novo.");
+      // mesma chave enquanto for o mesmo pedido: se a resposta se perdeu e a pessoa clicar de novo, não lança duas vezes
+      const igual = JSON.stringify(corpo);
+      if (!editando) { if (pdv.chaveDe !== igual) { pdv.chave = novoId(); pdv.chaveDe = igual; } corpo.chave_envio = pdv.chave; }
+      const r = await buscarNet(`${SUPABASE_URL}/functions/v1/criar-pedido`, { method: "POST",
+        headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${ses.session.access_token}` }, body: JSON.stringify(corpo) }, 30000);
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.erro || "Erro ao lançar o pedido.");
+      pdv.chave = pdv.chaveDe = null;
       pdv.itens = []; pdv.cliente = {}; pdv.busca = ""; pdv.assinatura = null; pdv.editando = null; if (["mesa", "local"].includes(pdv.tipo)) pdv.tipo = "retirada";
       if (pdv.origem !== "balcao") { pdv.origem = "balcao"; pdv.pag = "cartao_entrega"; }
       if (corpo.pagamento === "fiado") carregarEspeciais(true);
@@ -1225,7 +1489,7 @@ async function telaPdv() {
         if (novo && corpo.pagamento === "pix_entrega") mostrarPix(novo, { enviar: true });
       });
       carregarIndiceClientes(true);
-    } catch (e) { $("#pErro").textContent = e.message; btn.disabled = false; btn.textContent = editando ? "Salvar alterações" : "Lançar pedido"; }
+    } catch (e) { $("#pErro").textContent = erroClaro(e); btn.disabled = false; btn.textContent = editando ? "Salvar alterações" : "Lançar pedido"; }
   }
 
   // eventos (delegados: a tela não é redesenhada a cada tecla)
@@ -1974,7 +2238,7 @@ const agoraHHMM = () => { const d = new Date(); return `${String(d.getHours()).p
 // confere a cada minuto se já é hora do fechamento automático
 async function conferirFechamentoAuto() {
   const h = lerFechAuto(); if (!h || !loja) return;
-  if (!(await sb.auth.getSession()).data.session) return;
+  if (!logado) return;
   const hoje = diaISO(new Date());
   let feito = ""; try { feito = localStorage.getItem("fechFeito") || ""; } catch {}
   if (feito === hoje || agoraHHMM() < h) return;
@@ -2583,7 +2847,7 @@ function kmReta(a, b) {
 const MAPA = { busca: "https://nominatim.openstreetmap.org/search", rotas: "https://router.project-osrm.org" };
 async function nominatim(params) {
   const u = MAPA.busca + "?" + new URLSearchParams({ format: "json", limit: "5", countrycodes: "br", ...params });
-  const r = await fetch(u, { headers: { "Accept-Language": "pt-BR" } });
+  const r = await buscarNet(u, { headers: { "Accept-Language": "pt-BR" } });
   if (!r.ok) throw new Error("mapa indisponível (" + r.status + ")");
   return (await r.json()).map((x) => ({ lat: Number(x.lat), lng: Number(x.lon), nome: x.display_name }));
 }
@@ -2610,7 +2874,7 @@ async function distanciasCarro(origem, pontos) {
     const coords = [origem, ...lote].map((p) => `${p.lng.toFixed(6)},${p.lat.toFixed(6)}`).join(";");
     let kms = null;
     try {
-      const r = await fetch(`${MAPA.rotas}/table/v1/driving/${coords}?sources=0&annotations=distance`);
+      const r = await buscarNet(`${MAPA.rotas}/table/v1/driving/${coords}?sources=0&annotations=distance`);
       const j = await r.json();
       if (j.code === "Ok") kms = j.distances[0].slice(1).map((m) => m == null ? null : Math.round(m / 100) / 10);
     } catch {}
@@ -2675,7 +2939,7 @@ function carregarQr() {
   return libQr ??= new Promise((ok, falha) => {
     if (window.qrcode) return ok(window.qrcode);
     const sc = document.createElement("script");
-    sc.src = "https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js";
+    sc.src = "./qrcode.js";
     sc.onload = () => ok(window.qrcode); sc.onerror = () => { libQr = null; falha(new Error("não carregou o gerador de QR Code")); };
     document.head.appendChild(sc);
   });
@@ -2904,7 +3168,7 @@ async function telaApps() {
       const b = e.target; b.disabled = true; b.textContent = "Testando…"; msg.textContent = "";
       try {
         const { data: { session } } = await sb.auth.getSession();
-        const r = await fetch(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify({ acao: "testar", plataforma: pl }) });
+        const r = await buscarNet(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify({ acao: "testar", plataforma: pl }) });
         const j = await r.json().catch(() => ({}));
         if (j.ok) { msg.style.color = "var(--ok, #16a34a)"; msg.textContent = "✓ " + (j.info || "Conectado"); } else { msg.style.color = ""; msg.textContent = j.erro || `Falhou (${r.status}). Salve as chaves antes de testar.`; }
       } catch { msg.style.color = ""; msg.textContent = "Não consegui falar com o servidor."; }
@@ -3003,7 +3267,7 @@ async function telaWhatsapp() {
     const b = $("#zTeste"); b.disabled = true; b.textContent = "Enviando…";
     try {
       const { data: { session } } = await sb.auth.getSession();
-      const r = await fetch(`${SUPABASE_URL}/functions/v1/avisar-whatsapp`, { method: "POST",
+      const r = await buscarNet(`${SUPABASE_URL}/functions/v1/avisar-whatsapp`, { method: "POST",
         headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify({ teste: true, telefone: tel }) });
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.erro || "Falhou");
@@ -3024,7 +3288,7 @@ async function telaWhatsapp() {
 // --- Evolution API: estado do PC, QR Code e desconectar ---
 async function chamarWhats(corpo) {
   const { data: { session } } = await sb.auth.getSession();
-  const r = await fetch(`${SUPABASE_URL}/functions/v1/avisar-whatsapp`, { method: "POST",
+  const r = await buscarNet(`${SUPABASE_URL}/functions/v1/avisar-whatsapp`, { method: "POST",
     headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session?.access_token}` }, body: JSON.stringify(corpo) });
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.erro || `Falhou (${r.status})`);
