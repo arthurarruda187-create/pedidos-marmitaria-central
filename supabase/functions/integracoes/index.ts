@@ -32,6 +32,11 @@ type Evento = { id: string; codigo: string; pedidoId: string; bruto: unknown };
 
 class ErroApp extends Error { constructor(msg: string, public status = 0) { super(msg); } }
 
+// toda chamada tem tempo limite: um app pendurado não segura os outros
+const pedir = (url: string, opc: RequestInit = {}, ms = 15000) => fetch(url, { ...opc, signal: AbortSignal.timeout(ms) });
+// quando cada login foi renovado por esta instância (não joga fora um login recém-feito por causa de um 401 passageiro)
+const loginEm = new Map<string, number>();
+
 // mesmo aviso no máximo uma vez a cada 10 minutos (não enche o histórico)
 async function logLimitado(plataforma: string, acao: string, detalhe: string) {
   const { data: ult } = await db.from("integracao_log").select("em").eq("plataforma", plataforma).eq("acao", acao).order("id", { ascending: false }).limit(1).maybeSingle();
@@ -58,7 +63,7 @@ async function chamar(cfg: Cfg, metodo: string, caminho: string, corpo?: unknown
       const st = e instanceof ErroApp ? e.status : 0;
       const relogar = st === 401 && tentativa === 1 && !/oauth|token/.test(caminho);
       const instavel = (st === 0 && !(e instanceof ErroApp)) || st === 429 || st === 502 || st === 503 || st === 504;
-      if (relogar) continue; // o token foi apagado em chamarUmaVez: obterToken faz login de novo
+      if (relogar) { if (cfg.token) await new Promise((r) => setTimeout(r, 1500)); continue; } // o token foi apagado em chamarUmaVez: obterToken faz login de novo
       if (instavel && tentativa <= 2 && !caminho.includes("events:polling")) { await new Promise((r) => setTimeout(r, tentativa * 2500)); continue; }
       throw e;
     }
@@ -74,8 +79,12 @@ async function chamarUmaVez(cfg: Cfg, metodo: string, caminho: string, corpo?: u
   if (corpo !== undefined) headers["Content-Type"] = "application/json";
   if (od && cfg.plataforma === "keeta") headers["X-App-Signature"] = await hmacHex(cfg.client_secret, texto);
   if (!od && cfg.merchant_id && caminho.includes("events:polling")) headers["x-polling-merchants"] = cfg.merchant_id;
-  const r = await fetch(base + caminho, { method: metodo, headers, body: corpo === undefined ? undefined : texto });
-  if (r.status === 401) { await db.from("integracoes").update({ token: null, token_expira: null }).eq("plataforma", cfg.plataforma); cfg.token = null; cfg.token_expira = null; }
+  const r = await pedir(base + caminho, { method: metodo, headers, body: corpo === undefined ? undefined : texto });
+  if (r.status === 401 && Date.now() - (loginEm.get(cfg.plataforma) ?? 0) > 5 * 60000) {
+    // só apaga se ninguém renovou nesse meio tempo
+    await db.from("integracoes").update({ token: null, token_expira: null }).eq("plataforma", cfg.plataforma).eq("token", token);
+    cfg.token = null; cfg.token_expira = null;
+  }
   const t = await r.text();
   let dados: any = null; try { dados = t ? JSON.parse(t.replace(/("[^"\\]*"\s*:\s*)(-?\d{16,})(?=\s*[,}\]])/g, '$1"$2"')) : null; } catch { dados = t; }
   if (!r.ok) throw new ErroApp(`${metodo} ${caminho} → ${r.status} ${typeof dados === "string" ? dados.slice(0, 200) : JSON.stringify(dados)?.slice(0, 200)}`, r.status);
@@ -85,22 +94,28 @@ async function chamarUmaVez(cfg: Cfg, metodo: string, caminho: string, corpo?: u
 async function obterToken(cfg: Cfg): Promise<string> {
   if (cfg.token && cfg.token_expira && new Date(cfg.token_expira).getTime() > Date.now() + 60000) return cfg.token;
   if (!cfg.client_id || !cfg.client_secret) throw new ErroApp("Chaves do app (client id / secret) não configuradas.");
+  // outra chamada pode ter acabado de renovar: aproveita o login que já está no banco
+  const { data: atual } = await db.from("integracoes").select("token,token_expira,refresh_token").eq("plataforma", cfg.plataforma).maybeSingle();
+  if (atual?.refresh_token) cfg.refresh_token = atual.refresh_token;
+  if (atual?.token && atual.token !== cfg.token && atual.token_expira && new Date(atual.token_expira).getTime() > Date.now() + 60000) {
+    cfg.token = atual.token; cfg.token_expira = atual.token_expira; return atual.token;
+  }
   let r: Response;
   if (cfg.plataforma === "aiqfome") return tokenMagalu(cfg, { grant_type: "refresh_token", refresh_token: cfg.refresh_token ?? "" });
   if (cfg.plataforma === "ifood") {
-    r = await fetch(`${IFOOD_URL}/authentication/v1.0/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    r = await pedir(`${IFOOD_URL}/authentication/v1.0/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grantType: "client_credentials", clientId: cfg.client_id, clientSecret: cfg.client_secret }) });
   } else {
     const base = String(cfg.base_url || "").replace(/\/$/, "");
     if (!base) throw new ErroApp("Endereço da API do app não configurado.");
-    r = await fetch(`${base}/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    r = await pedir(`${base}/oauth/token`, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
       body: new URLSearchParams({ grant_type: "client_credentials", client_id: cfg.client_id, client_secret: cfg.client_secret, ...(cfg.plataforma === "keeta" ? { scope: "od.all" } : {}) }) });
   }
   const j = await r.json().catch(() => ({}));
   const token = j.accessToken ?? j.access_token;
   if (!r.ok || !token) throw new ErroApp(`Login no app recusado (${r.status}). Confira o client id e o client secret.`, r.status);
   const exp = new Date(Date.now() + (Number(j.expiresIn ?? j.expires_in) || 3600) * 1000).toISOString();
-  cfg.token = token; cfg.token_expira = exp;
+  cfg.token = token; cfg.token_expira = exp; loginEm.set(cfg.plataforma, Date.now());
   await db.from("integracoes").update({ token, token_expira: exp }).eq("plataforma", cfg.plataforma);
   return token;
 }
@@ -108,14 +123,26 @@ async function obterToken(cfg: Cfg): Promise<string> {
 // aiqfome: login pelo ID Magalu (código de autorização no começo, depois refresh token)
 async function tokenMagalu(cfg: Cfg, campos: Record<string, string>): Promise<string> {
   if (campos.grant_type === "refresh_token" && !campos.refresh_token) throw new ErroApp("Loja ainda não autorizada no aiqfome. No painel, clique em \"Autorizar loja no aiqfome\".");
-  const r = await fetch(MAGALU_TOKEN, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
+  const r = await pedir(MAGALU_TOKEN, { method: "POST", headers: { "Content-Type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_id: cfg.client_id, client_secret: cfg.client_secret, redirect_uri: AIQ_REDIRECT, ...campos }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || !j.access_token) {
-    if (campos.grant_type === "refresh_token") await db.from("integracoes").update({ refresh_token: null, token: null, token_expira: null }).eq("plataforma", "aiqfome");
+    if (campos.grant_type === "refresh_token") {
+      // duas renovações ao mesmo tempo: a outra ganhou e já gravou um login bom — usa o dela
+      await new Promise((ok) => setTimeout(ok, 1500));
+      const { data: a } = await db.from("integracoes").select("token,token_expira,refresh_token").eq("plataforma", "aiqfome").maybeSingle();
+      if (a?.refresh_token && a.refresh_token !== campos.refresh_token && a.token && new Date(a.token_expira ?? 0).getTime() > Date.now()) {
+        cfg.token = a.token; cfg.token_expira = a.token_expira; cfg.refresh_token = a.refresh_token; return a.token;
+      }
+      // ID Magalu fora do ar não pode apagar a autorização da loja: só apaga quando ele diz que ela não vale mais
+      if (![400, 401].includes(r.status) || !/invalid_grant|invalid_token|expired|revoked/i.test(`${j.error ?? ""} ${j.error_description ?? ""}`))
+        throw new ErroApp(`ID Magalu instável (${r.status} ${j.error ?? ""}). Tento de novo sozinho.`, 503);
+      await db.from("integracoes").update({ refresh_token: null, token: null, token_expira: null }).eq("plataforma", "aiqfome").eq("refresh_token", campos.refresh_token);
+    }
     throw new ErroApp(`ID Magalu recusou o login (${r.status} ${j.error_description ?? j.error ?? ""}). Autorize a loja de novo no painel.`, r.status);
   }
   const exp = new Date(Date.now() + (Number(j.expires_in) || 7200) * 1000).toISOString();
+  loginEm.set("aiqfome", Date.now());
   cfg.token = j.access_token; cfg.token_expira = exp; cfg.refresh_token = j.refresh_token ?? cfg.refresh_token;
   await db.from("integracoes").update({ token: cfg.token, token_expira: exp, refresh_token: cfg.refresh_token }).eq("plataforma", "aiqfome");
   return cfg.token!;
@@ -324,7 +351,7 @@ async function diagnosticoAiq(cfg: Cfg) {
   const token = await obterToken(cfg);
   const partes: string[] = [];
   for (const u of ["https://plataforma.aiqfome.com/api/v2/store", "https://plataforma.aiqfome.com/api/od/v1/merchant", "https://plataforma.aiqfome.com/api/v1/store"]) {
-    try { const r = await fetch(u, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }); partes.push(`${u.replace("https://plataforma.aiqfome.com", "")} → ${r.status} ${(await r.text()).slice(0, 220)}`); }
+    try { const r = await pedir(u, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } }); partes.push(`${u.replace("https://plataforma.aiqfome.com", "")} → ${r.status} ${(await r.text()).slice(0, 220)}`); }
     catch (e) { partes.push(`${u} → ${(e as Error).message}`); }
   }
   await log("aiqfome", "diagnóstico", false, partes.join(" | "));
@@ -340,13 +367,13 @@ async function onboardingAiq(cfg: Cfg, forcar = false) {
   const token = await obterToken(cfg);
   const h = { Authorization: `Bearer ${token}`, Accept: "application/json", "Content-Type": "application/json" };
   let lojaId = cfg.merchant_id;
-  const rl = await fetch(`${AIQ}/api/v2/store`, { headers: h });
+  const rl = await pedir(`${AIQ}/api/v2/store`, { headers: h });
   const tl = await rl.text();
   try { const j = JSON.parse(tl); const lista = Array.isArray(j?.data) ? j.data : Array.isArray(j) ? j : j?.data ? [j.data] : []; if (lista[0]?.id) lojaId = String(lista[0].id); } catch { /* segue */ }
   if (!lojaId) { await log("aiqfome", "onboarding", false, `Não achei o ID da loja: GET /api/v2/store → ${rl.status} ${tl.slice(0, 250)}`); return; }
   const corpo = { merchantId: "marmitaria-central", orderingAppMerchantId: Number(lojaId),
     getMerchantURL: { baseURL: `${Deno.env.get("SUPABASE_URL")}/functions/v1/integracoes/aiqfome` } };
-  const r = await fetch(`${AIQ}/api/od/v1/merchantOnboarding?merchantId=marmitaria-central`, { method: "PUT", headers: h, body: JSON.stringify(corpo) });
+  const r = await pedir(`${AIQ}/api/od/v1/merchantOnboarding?merchantId=marmitaria-central`, { method: "PUT", headers: h, body: JSON.stringify(corpo) });
   const t = await r.text();
   await db.from("integracoes").update({ merchant_id: lojaId }).eq("plataforma", "aiqfome");
   cfg.merchant_id = lojaId;
@@ -359,7 +386,7 @@ async function onboardingAiq(cfg: Cfg, forcar = false) {
 let lojasAiq: { ids: string[]; em: number } | null = null;
 async function aiqV2(cfg: Cfg, caminho: string) {
   const token = await obterToken(cfg);
-  const r = await fetch(`${AIQ}/api/v2${caminho}`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
+  const r = await pedir(`${AIQ}/api/v2${caminho}`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/json" } });
   const t = await r.text();
   let j: any = null; try { j = t ? JSON.parse(t) : null; } catch { j = t; }
   if (!r.ok) throw new ErroApp(`GET /api/v2${caminho} → ${r.status} ${t.slice(0, 200)}`, r.status);
@@ -505,7 +532,11 @@ async function sincronizar(cfg: Cfg) {
   const feitos: Evento[] = [];
   for (const e of evs) {
     try { await processar(cfg, e); feitos.push(e); }
-    catch (err) { await log(cfg.plataforma, `evento ${e.codigo}`, false, (err as Error).message); if (!(err instanceof ErroApp) || (err.status >= 400 && err.status < 500)) feitos.push(e); }
+    catch (err) {
+      // pedido novo que ainda não entrou: NÃO dá baixa no aviso — o app manda de novo e a gente tenta outra vez (até 2 h)
+      const c = String(e.codigo || "").toUpperCase(), criado = new Date((e.bruto as any)?.createdAt ?? Date.now()).getTime();
+      if ((NOVO.has(c) || CONFIRMOU.has(c)) && !(Date.now() - criado > 2 * 3600000)) { await logLimitado(cfg.plataforma, `evento ${e.codigo}`, `${(err as Error).message} (vou tentar de novo)`); continue; }
+      await log(cfg.plataforma, `evento ${e.codigo}`, false, (err as Error).message); if (!(err instanceof ErroApp) || (err.status >= 400 && err.status < 500)) feitos.push(e); }
   }
   await confirmarEventos(cfg, feitos); // reconhece o que foi tratado (o resto volta no próximo polling)
   return evs.length;
@@ -650,10 +681,11 @@ Deno.serve(async (req) => {
 
   try {
     if (b.acao === "sincronizar") {
-      if (!(await segredoOk(b.segredo))) return json({ erro: "não autorizado" }, 401);
+      // agendador (segredo) ou o painel logado, quando percebe que o agendador parou
+      if (!(b.segredo && await segredoOk(b.segredo)) && !(await ehAdmin(req))) return json({ erro: "não autorizado" }, 401);
       const { data: cfgs } = await db.from("integracoes").select("*").eq("ativo", true);
       const resumo: Record<string, unknown> = {};
-      for (const cfg of (cfgs ?? []) as Cfg[]) {
+      await Promise.all(((cfgs ?? []) as Cfg[]).map(async (cfg) => { // cada app por si: um lento não atrasa os outros
         try {
           resumo[cfg.plataforma] = await sincronizar(cfg);
           await db.from("integracoes").update({ ultimo_sync: new Date().toISOString(), ultimo_erro: null }).eq("plataforma", cfg.plataforma);
@@ -661,7 +693,7 @@ Deno.serve(async (req) => {
           resumo[cfg.plataforma] = (e as Error).message;
           await db.from("integracoes").update({ ultimo_erro: (e as Error).message.slice(0, 500), ultimo_erro_em: new Date().toISOString() }).eq("plataforma", cfg.plataforma);
         }
-      }
+      }));
       return json({ ok: true, resumo });
     }
 
