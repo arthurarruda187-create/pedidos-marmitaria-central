@@ -3,7 +3,7 @@ name: Publicar site no GitHub Pages
 on:
   push:
     branches: [main]
-    paths: ["site/**", ".github/workflows/publicar-site.yml"]
+    paths: ["site/**", ".github/workflows/publicar-site.yml", "ferramentas/carimbar.mjs"]
   workflow_dispatch:
 
 permissions:
@@ -20,6 +20,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # Confere se nada está quebrado e grava no sw.js a impressão digital de cada arquivo do app.
+      # Se um arquivo tiver erro de escrita, a publicação PARA aqui e o site continua na versão boa.
+      - name: Conferir e carimbar a versão
+        run: node ferramentas/carimbar.mjs "${GITHUB_SHA::7}"
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
