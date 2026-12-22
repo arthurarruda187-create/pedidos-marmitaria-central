@@ -72,7 +72,7 @@ Deno.serve(async (req) => {
 
   // mesmo envio repetido (clique duplo, internet caiu e o cliente tentou de novo): devolve o pedido já gravado
   const chave = typeof (entrada as any).chave_envio === "string" ? (entrada as any).chave_envio.slice(0, 64) : null;
-  if (chave) {
+  if (chave && !(entrada as any).editar_id) {
     const { data: ja } = await db.from("pedidos").select("id,numero,pix_copia_cola,pix_qr_base64,checkout_url").eq("chave_envio", chave).maybeSingle();
     if (ja) return json({ id: ja.id, numero: ja.numero, pix_copia_cola: ja.pix_copia_cola, pix_qr_base64: ja.pix_qr_base64, checkout_url: ja.checkout_url });
   }
