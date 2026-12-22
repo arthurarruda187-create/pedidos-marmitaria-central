@@ -1,12 +1,12 @@
 # Backup do sistema da Marmitaria
 
-**Quando:** todo domingo às 03:17, automático (GitHub Actions → "Backup semanal").
+**Quando:** todo dia às 03:17, automático (GitHub Actions → "Backup diário").
 **O que vai:** todas as tabelas do banco (cardápio, pedidos, clientes, cupons, entregadores, configurações) e as fotos do cardápio.
-**Onde fica:** GitHub → repositório → aba **Actions** → **Backup semanal** → clique numa execução → **Artifacts**. Cada backup fica 90 dias.
+**Onde fica:** GitHub → repositório → aba **Actions** → **Backup diário** → clique numa execução → **Artifacts**. Cada backup fica 90 dias.
 **Segurança:** o arquivo é criptografado com a `BACKUP_SENHA`. Sem essa senha ninguém abre — nem você. Guarde-a num lugar seguro.
 
 ## Fazer um backup agora
-Actions → Backup semanal → **Run workflow**.
+Actions → Backup diário → **Run workflow**.
 
 ## Abrir um backup (no PC com Git Bash, WSL ou Linux)
 ```bash
