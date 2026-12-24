@@ -1,5 +1,5 @@
 import { sb, SUPABASE_URL, SUPABASE_ANON_KEY, brl, esc, $, NOMES_PAGAMENTO, NOMES_PAG_STATUS, NOMES_STATUS, DIAS,
-  foneWhats, foneBonito, textoPedido, precoEfetivo, precoAPartir, CANAIS, APPS_DELIVERY, taxaDoBairro, kmBonito, carregarRuas, buscarRuas, MSG_WHATS_PADRAO, MSG_WHATS_ROTULO , kmLinhaReta, carregarLeaflet, desenharRaios, CORES_FAIXA, CSS_MAPA, taxaPorFaixa, buscarNet, ehErroDeRede, erroClaro, novoId } from "./comum.js";
+  foneWhats, foneBonito, textoPedido, precoEfetivo, precoAPartir, CANAIS, APPS_DELIVERY, taxaDoBairro, kmBonito, carregarRuas, buscarRuas, MSG_WHATS_PADRAO, MSG_WHATS_ROTULO , kmLinhaReta, carregarLeaflet, desenharRaios, CORES_FAIXA, CSS_MAPA, taxaPorFaixa, buscarNet, ehErroDeRede, erroClaro, novoId, chamarFuncao, atrasoRelogio } from "./comum.js";
 import { ligarBotaoInstalar, manterTelaAcesa, quandoTiverVersaoNova, rodandoComoApp } from "./app.js";
 
 // ======================================================================
@@ -35,10 +35,7 @@ async function iniciar() {
     if (error && ehErroDeRede(error)) return esperarInternet();
     if (!session) return mostrarLogin();
     const { data: admin, error: eAdm } = await sb.rpc("is_admin");
-    if (eAdm) {
-      if (tentativaIni === 1) await sb.auth.refreshSession().catch(() => {}); // pode ser só o login vencido
-      return esperarInternet();
-    }
+    if (eAdm) return esperarInternet(); // login vencido já foi renovado sozinho (comum.js); aqui é internet ou servidor
     if (!admin) { saindo = true; await sb.auth.signOut({ scope: "local" }); saindo = false; return mostrarLogin("Este usuário não é administrador da loja."); }
     if (!(await carregarLoja())) return esperarInternet();
     await carregarEntregadores();
@@ -63,12 +60,22 @@ async function iniciar() {
 async function servidorResponde() {
   try { return (await buscarNet(`${SUPABASE_URL}/auth/v1/health`, { headers: { apikey: SUPABASE_ANON_KEY }, cache: "no-store" }, 6000)).ok; } catch { return false; }
 }
-// Depois de uma falha, a biblioteca de login fica um tempo sem tentar de novo: assim que o sistema responde, reabre a página limpa
+/** Reabre a página, no máximo uma vez a cada 3 minutos: NUNCA pode ficar recarregando em círculo. Devolve false se não reabriu. */
+function reabrir(motivo) {
+  try {
+    const ult = Number(sessionStorage.getItem("reabriu")) || 0;
+    if (Math.abs(Date.now() - ult) < 180000) return false;
+    sessionStorage.setItem("reabriu", String(Date.now())); sessionStorage.setItem("reabriuPor", motivo);
+  } catch { return false; } // sem como lembrar: melhor não recarregar
+  location.reload();
+  return true;
+}
+// Depois de uma falha, a biblioteca de login fica um tempo sem tentar de novo: quando o sistema responde, reabre a página limpa UMA vez; depois disso, tenta sem recarregar
 async function tentarDeNovo() {
   clearTimeout(tIni);
   if (iniciando) return;
-  if (await servidorResponde()) return location.reload();
-  esperarInternet();
+  if ((await servidorResponde()) && reabrir("entrada")) return;
+  iniciar();
 }
 // avisa a página que o programa carregou (senão ela mostra "O painel não abriu" com o botão Reparar)
 function abriu() { window.__abriu = true; const n = $("#naoAbriu"); if (n) n.style.display = "none"; }
@@ -417,7 +424,20 @@ function alerta(chave, html, tipo = "erro") {
   const cx = $("#faixaAlertas"); if (!cx) return;
   cx.innerHTML = [...alertas].map(([k, a]) => `<div class="faixa-alerta ${a.tipo}" data-alerta="${k}"><span>${a.html}</span></div>`).join("");
 }
+// Tela congelada (janela de impressão, computador sobrecarregado ou dormindo): mede e, ao voltar, dá um tempo para se atualizar antes de avisar ou reabrir
+let ultimaVolta = Date.now(), visivelAntes = true, fimImpLenta = 0;
+function medirTravada() {
+  const agora = Date.now(), parado = agora - ultimaVolta, visivel = !document.hidden;
+  // com a janela escondida o navegador já espaça os relógios para 1 min: aí só conta como travada acima disso
+  if (parado > 75000 || (parado > 30000 && visivel && visivelAntes)) {
+    ultimoContato = Math.max(ultimoContato, agora - 40000);
+    if (visivel && visivelAntes && agora - fimImpLenta > 8000) registrarErro("tela congelada", new Error(`tela parada por ${Math.round(parado / 1000)} s`));
+    conferirMudancas();
+  }
+  ultimaVolta = agora; visivelAntes = visivel;
+}
 function vigiarConexao() {
+  medirTravada();
   if (!logado) return;
   const seg = (Date.now() - ultimoContato) / 1000;
   if (seg < 65) return;
@@ -427,12 +447,22 @@ function vigiarConexao() {
   // o sistema responde mas este painel não consegue se atualizar há 3 min: reabre sozinho
   if (seg > 180 && Date.now() - ultimaCura > 60000 && !pdv.itens.length && !$(".fundo-modal")) {
     ultimaCura = Date.now();
-    servidorResponde().then((sim) => { if (sim && Date.now() - ultimoContato > 180000) location.reload(); });
+    servidorResponde().then((sim) => { if (sim && Date.now() - ultimoContato > 180000) reabrir("sem contato"); });
   }
 }
 let ultimaCura = 0;
 let sincPedida = 0;
+// quantos painéis estão abertos neste computador (cada um segura uma "senha" enquanto existe)
+navigator.locks?.request("painel-aberto", { mode: "shared" }, () => new Promise(() => {})).catch(() => {});
+async function vigiarComputador() {
+  const at = atrasoRelogio(), min = Math.round(Math.abs(at || 0) / 60000);
+  alerta("relogio", at != null && Math.abs(at) > 90000 ? `🕒 O relógio deste computador está <b>${min} min ${at > 0 ? "atrasado" : "adiantado"}</b>. Clique com o botão direito no relógio do Windows → <b>Ajustar data e hora</b> → <b>Sincronizar agora</b>.` : null, "aviso");
+  const n = ((await navigator.locks?.query?.())?.held || []).filter((l) => l.name === "painel-aberto").length;
+  alerta("dois", n > 1 ? `🪟 Há <b>${n} painéis abertos</b> neste computador. Deixe só um e feche os outros no X: assim o computador fica mais leve.` : null, "aviso");
+  return n;
+}
 async function vigiarSistema() {
+  if (logado) vigiarComputador().catch(() => {});
   if (!logado || Date.now() - ultimoContato > 60000) return; // sem internet: o outro aviso já cobre
   try {
     const { data: apps, error } = await sb.from("integracoes").select("plataforma,ativo,ultimo_sync,ultimo_erro").eq("ativo", true);
@@ -450,10 +480,7 @@ async function vigiarSistema() {
     }
   } catch { /* tenta de novo na próxima */ }
 }
-async function chamarIntegracao(corpo) {
-  const { data } = await sb.auth.getSession();
-  return buscarNet(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${data.session?.access_token}` }, body: JSON.stringify(corpo) }, 60000);
-}
+const chamarIntegracao = (corpo) => chamarFuncao("integracoes", corpo, 60000);
 
 // Erros da tela ficam gravados no banco (sem dados de cliente) para achar a causa depois
 const errosVistos = new Map();
@@ -971,6 +998,8 @@ function mandarParaImpressora(w, auto = false) {
       const t0 = Date.now();
       w.print();
       const seg = (Date.now() - t0) / 1000;
+      if (seg > 12) fimImpLenta = Date.now();
+      if (seg > 12 && !auto) registrarErro("impressão", new Error(`print() manual ficou ${Math.round(seg)} s parado`));
       // na impressão direta isso leva 1 a 3 s; se ficou parado é porque abriu uma janela esperando alguém clicar
       if (auto && seg > 12) {
         alerta("janela", `🖨 <b>Abriu uma janela de impressão neste computador.</b> Feche este painel e abra pelo atalho <b>Painel Marmitaria</b> da área de trabalho para imprimir direto.`, "aviso");
@@ -1460,20 +1489,18 @@ async function telaPdv() {
       taxa_manual: pdv.tipo === "entrega" && taxaManual() != null ? taxaManual() : null,
       ...(pdv.pag === "fiado" && pdv.assinatura ? { assinatura: pdv.assinatura } : {}) };
     try {
-      const { data: ses } = await sb.auth.getSession();
-      if (!ses?.session) throw new Error("Sem internet ou login encerrado. Confira a conexão e tente de novo.");
       // mesma chave enquanto for o mesmo pedido: se a resposta se perdeu e a pessoa clicar de novo, não lança duas vezes
       const igual = JSON.stringify(corpo);
       if (!editando) { if (pdv.chaveDe !== igual) { pdv.chave = novoId(); pdv.chaveDe = igual; } corpo.chave_envio = pdv.chave; }
-      const r = await buscarNet(`${SUPABASE_URL}/functions/v1/criar-pedido`, { method: "POST",
-        headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${ses.session.access_token}` }, body: JSON.stringify(corpo) }, 30000);
+      const r = await chamarFuncao("criar-pedido", corpo, 30000);
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.erro || "Erro ao lançar o pedido.");
       pdv.chave = pdv.chaveDe = null;
       pdv.itens = []; pdv.cliente = {}; pdv.busca = ""; pdv.assinatura = null; pdv.editando = null; if (["mesa", "local"].includes(pdv.tipo)) pdv.tipo = "retirada";
       if (pdv.origem !== "balcao") { pdv.origem = "balcao"; pdv.pag = "cartao_entrega"; }
       if (corpo.pagamento === "fiado") carregarEspeciais(true);
-      $("#pBusca").value = ""; desenharCarrinho(); desenharProdutos(); $("#pBusca").focus();
+      // a pessoa pode já ter saído desta tela enquanto o pedido era gravado: ele imprime e avisa do mesmo jeito
+      if ($("#pBusca")) { $("#pBusca").value = ""; desenharCarrinho(); desenharProdutos(); $("#pBusca").focus(); }
       document.body.classList.remove("pdv-carrinho-aberto");
       const buscarPedido = async () => { await carregarPedidos(); let p = pedidos.get(res.id);
         if (!p) { const { data } = await sb.from("pedidos").select("*").eq("id", res.id).maybeSingle(); p = data; } return p; };
@@ -1489,7 +1516,7 @@ async function telaPdv() {
         if (novo && corpo.pagamento === "pix_entrega") mostrarPix(novo, { enviar: true });
       });
       carregarIndiceClientes(true);
-    } catch (e) { $("#pErro").textContent = erroClaro(e); btn.disabled = false; btn.textContent = editando ? "Salvar alterações" : "Lançar pedido"; }
+    } catch (e) { if ($("#pErro")) $("#pErro").textContent = erroClaro(e); else aviso("O pedido NÃO foi lançado: " + erroClaro(e), "erro"); btn.disabled = false; btn.textContent = editando ? "Salvar alterações" : "Lançar pedido"; }
   }
 
   // eventos (delegados: a tela não é redesenhada a cada tecla)
@@ -3167,8 +3194,7 @@ async function telaApps() {
     box.querySelector("[data-testar-app]").onclick = async (e) => {
       const b = e.target; b.disabled = true; b.textContent = "Testando…"; msg.textContent = "";
       try {
-        const { data: { session } } = await sb.auth.getSession();
-        const r = await buscarNet(`${SUPABASE_URL}/functions/v1/integracoes`, { method: "POST", headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify({ acao: "testar", plataforma: pl }) });
+        const r = await chamarFuncao("integracoes", { acao: "testar", plataforma: pl });
         const j = await r.json().catch(() => ({}));
         if (j.ok) { msg.style.color = "var(--ok, #16a34a)"; msg.textContent = "✓ " + (j.info || "Conectado"); } else { msg.style.color = ""; msg.textContent = j.erro || `Falhou (${r.status}). Salve as chaves antes de testar.`; }
       } catch { msg.style.color = ""; msg.textContent = "Não consegui falar com o servidor."; }
@@ -3266,9 +3292,7 @@ async function telaWhatsapp() {
     if (tel.length < 10) return aviso("Digite o número com DDD", "erro");
     const b = $("#zTeste"); b.disabled = true; b.textContent = "Enviando…";
     try {
-      const { data: { session } } = await sb.auth.getSession();
-      const r = await buscarNet(`${SUPABASE_URL}/functions/v1/avisar-whatsapp`, { method: "POST",
-        headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session.access_token}` }, body: JSON.stringify({ teste: true, telefone: tel }) });
+      const r = await chamarFuncao("avisar-whatsapp", { teste: true, telefone: tel });
       const res = await r.json().catch(() => ({}));
       if (!r.ok) throw new Error(res.erro || "Falhou");
       aviso("Mensagem de teste enviada! Confira o WhatsApp.", "ok");
@@ -3287,9 +3311,7 @@ async function telaWhatsapp() {
 
 // --- Evolution API: estado do PC, QR Code e desconectar ---
 async function chamarWhats(corpo) {
-  const { data: { session } } = await sb.auth.getSession();
-  const r = await buscarNet(`${SUPABASE_URL}/functions/v1/avisar-whatsapp`, { method: "POST",
-    headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${session?.access_token}` }, body: JSON.stringify(corpo) });
+  const r = await chamarFuncao("avisar-whatsapp", corpo);
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.erro || `Falhou (${r.status})`);
   return d;

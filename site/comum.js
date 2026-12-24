@@ -23,21 +23,82 @@ export function novoId() {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+// ---------- Relógio e login ----------
+// O login da loja vale 1 hora, e a biblioteca escolhe a hora de renovar pelo relógio do APARELHO. Num computador com o relógio
+// 3 minutos atrasado ela achava que ainda valia, o servidor recusava tudo (erro 401) e, uma vez por hora, o painel parava por uns minutos.
+// Agora: (1) mede a diferença para o relógio do servidor, (2) renova antes de vencer, (3) se mesmo assim o servidor recusar, renova na hora e refaz a consulta.
+let difRelogio = null; // servidor menos aparelho, em ms
+/** Quantos ms o relógio deste aparelho está atrasado (negativo = adiantado). null = ainda não deu para medir. */
+export const atrasoRelogio = () => difRelogio;
+export const agoraServidor = () => Date.now() + (difRelogio || 0);
+const lerToken = (t) => { try { return JSON.parse(atob(String(t).split(".")[1].replace(/-/g, "+").replace(/_/g, "/"))); } catch { return null; } };
+/** Quando vence o login (ms). null = não é login de pessoa (chave pública do cardápio). */
+const venceEm = (t) => { const p = lerToken(t); return p?.exp && p?.sub ? p.exp * 1000 : null; };
+function medirRelogio(resp, inicio) {
+  const d = Date.parse(resp.headers.get("date") || ""), fim = Date.now();
+  if (d && fim >= inicio && fim - inicio < 3000) difRelogio = d + 500 - (inicio + fim) / 2;
+}
+let renovacao = null, renovouEm = 0;
+/** Garante um login novo. `usado` = o que o servidor recusou. Vários pedidos ao mesmo tempo dividem a mesma renovação. */
+export function renovarLogin(usado) {
+  return renovacao ??= (async () => {
+    const s = (await sb.auth.getSession()).data?.session;
+    if (s && usado && s.access_token !== usado && venceEm(s.access_token) - agoraServidor() > 60000) return s.access_token; // outra janela já renovou
+    const r = await sb.auth.refreshSession();
+    renovouEm = performance.now();
+    return r.data?.session?.access_token || null;
+  })().catch(() => null).finally(() => { renovacao = null; });
+}
+const enderecoDe = (url) => String(url?.url || url);
+async function comLogin(url, opc, limiteMs) {
+  const inicio = Date.now(), r = await buscarNet(url, opc, limiteMs), end = enderecoDe(url);
+  if (end.includes("/rest/v1/")) medirRelogio(r, inicio);
+  if (r.status !== 401 || end.includes("/auth/v1/")) return r;
+  const h = new Headers(opc.headers), usado = (h.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!venceEm(usado)) return r; // visitante do cardápio: não tem login para renovar
+  const novo = await renovarLogin(usado);
+  if (!novo || novo === usado) return r;
+  h.set("Authorization", "Bearer " + novo);
+  return buscarNet(url, { ...opc, headers: h }, limiteMs);
+}
+/** Chama uma função do servidor com o login da loja (renova antes se estiver vencendo; se for recusado, renova e repete uma vez). */
+export async function chamarFuncao(nome, corpo, limiteMs = 45000) {
+  let token = (await sb.auth.getSession()).data?.session?.access_token;
+  if (token && venceEm(token) - agoraServidor() < 60000) token = (await renovarLogin(token)) || token;
+  if (!token) throw new Error("Sem internet ou login encerrado. Confira a conexão e tente de novo.");
+  const ir = (t) => buscarNet(`${SUPABASE_URL}/functions/v1/${nome}`, { method: "POST",
+    headers: { "Content-Type": "application/json", apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${t}` }, body: JSON.stringify(corpo) }, limiteMs);
+  const r = await ir(token);
+  if (r.status !== 401 && r.status !== 403) return r; // recusado = nada foi feito lá, então pode repetir sem risco de duplicar
+  const novo = await renovarLogin(token);
+  return novo && novo !== token ? ir(novo) : r;
+}
+async function manterLogin() {
+  try {
+    const t = (await sb.auth.getSession()).data?.session?.access_token;
+    if (t && venceEm(t) - agoraServidor() < 5 * 60000 && (!renovouEm || performance.now() - renovouEm > 4 * 60000)) await renovarLogin(t);
+  } catch { /* tenta de novo em 30 s */ }
+}
+
 export const sb = createClient(SUPABASE_URL, SUPABASE_ANON_KEY, {
   global: { fetch: async (url, opc = {}) => {
-    const envio = String(url?.url || url).includes("/storage/"); // foto pode demorar mais
+    const envio = enderecoDe(url).includes("/storage/"); // foto pode demorar mais
     const leitura = !opc.method || opc.method === "GET" || opc.method === "HEAD";
-    try { return await buscarNet(url, opc, envio ? 90000 : 20000); }
+    try { return await comLogin(url, opc, envio ? 90000 : 20000); }
     catch (e) { // leitura que falhou por um soluço da internet: tenta mais uma vez
       if (!leitura || opc.signal?.aborted) throw e;
       await new Promise((r) => setTimeout(r, 700));
-      return buscarNet(url, opc, 20000);
+      return comLogin(url, opc, 20000);
     }
   } },
   // o sinal de vida roda fora da página: com a janela minimizada o navegador não derruba a conexão ao vivo
   realtime: { worker: typeof Worker !== "undefined" },
 });
 export { SUPABASE_URL, SUPABASE_ANON_KEY };
+// login recém-renovado traz a hora do servidor: serve para medir o relógio mesmo que o navegador esconda o cabeçalho "Date"
+sb.auth.onAuthStateChange((ev, s) => { const p = ev === "TOKEN_REFRESHED" && lerToken(s?.access_token); if (p?.iat) difRelogio = p.iat * 1000 + 500 - Date.now(); });
+setInterval(manterLogin, 30000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) manterLogin(); });
 
 export const brl = (v) => Number(v || 0).toLocaleString("pt-BR", { style: "currency", currency: "BRL" });
 
