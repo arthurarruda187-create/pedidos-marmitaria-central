@@ -22,7 +22,33 @@ const num = (v) => Number(v || 0);
 // Login
 // ======================================================================
 let logado = false, saindo = false, tentativaIni = 0, tIni = null, iniciando = false;
-const dormir = (ms) => new Promise((r) => setTimeout(r, ms));
+// Relógio próprio. Com o painel minimizado ou atrás de outra janela (o app do iFood, por exemplo), o Chrome só deixa os relógios da
+// página andarem uma vez por minuto: a campainha e a conferência de pedidos atrasavam. O relógio de um "worker" não tem esse limite.
+const tarefas = new Map();
+let nTarefa = 0, relogio = null, tiques = 0, tiquesAntes = -1;
+try {
+  relogio = new Worker(URL.createObjectURL(new Blob(["var m={};onmessage=function(e){var d=e.data;if(d.parar){clearInterval(m[d.parar]);delete m[d.parar];return;}var i=(d.rep?setInterval:setTimeout)(function(){postMessage(d.id)},d.ms);if(d.rep)m[d.id]=i;}"], { type: "text/javascript" })));
+  relogio.onmessage = (e) => { tiques++; const t = tarefas.get(e.data); if (!t) return; if (!t.rep) tarefas.delete(e.data); t.fn(); };
+  relogio.onerror = () => relogioComum();
+} catch { relogio = null; }
+function relogioComum() { // o relógio próprio não funcionou: volta para o da página
+  if (!relogio) return;
+  try { relogio.terminate(); } catch { /* já parou */ }
+  relogio = null;
+  for (const t of tarefas.values()) if (t.rep) t.id = setInterval(t.fn, t.ms);
+}
+setInterval(() => { if (relogio && tiques === tiquesAntes) relogioComum(); tiquesAntes = tiques; }, 60000);
+/** Repete fn a cada ms, mesmo com a janela escondida. Devolve a função que para. */
+function aCada(ms, fn) {
+  const id = ++nTarefa, t = { fn, ms, rep: true };
+  tarefas.set(id, t);
+  if (relogio) relogio.postMessage({ id, ms, rep: true }); else t.id = setInterval(fn, ms);
+  return () => { tarefas.delete(id); clearInterval(t.id); relogio?.postMessage({ parar: id }); };
+}
+const dormir = (ms) => new Promise((r) => {
+  setTimeout(r, ms);
+  if (relogio) { const id = ++nTarefa; tarefas.set(id, { fn: r }); relogio.postMessage({ id, ms }); }
+});
 // Falta de internet NUNCA derruba o login: espera a conexão voltar e entra sozinho
 // (ex.: o PC liga e o painel abre antes do Wi-Fi conectar).
 async function iniciar() {
@@ -52,7 +78,9 @@ async function iniciar() {
     irPara(location.hash.slice(1) || "pedidos");
     retomarSom();
     navigator.storage?.persist?.().catch(() => {}); // pede ao navegador para não limpar o login e a configuração da impressora
-    lembrarImpressao();
+    lembrarImpressao(); mostrarEsperaImp();
+    let motivo = ""; try { motivo = sessionStorage.getItem("reabriuPor") || ""; sessionStorage.removeItem("reabriuPor"); } catch {}
+    if (motivo) registrarErro("reabriu sozinho", new Error(`${motivo}; ${fichaDoComputador()}`));
   } catch (e) { registrarErro("abrir o painel", e); esperarInternet(); }
   finally { clearTimeout(demora); iniciando = false; }
 }
@@ -329,13 +357,13 @@ function retomarSom() {
   const solta = () => { audio?.resume().catch(() => {}); if (aba === "pedidos") setTimeout(telaPedidos, 200); };
   setTimeout(() => { if (audio?.state === "running") return; addEventListener("pointerdown", solta, { once: true }); addEventListener("keydown", solta, { once: true }); if (aba === "pedidos") telaPedidos(); }, 600);
 }
-setInterval(() => {
+aCada(4000, () => {
   if (!logado) return;
   const novos = [...pedidos.values()].filter((p) => p.status === "novo" && !agendadoLonge(p)).length;
   if (novos) bip();
-  document.title = novos ? `(${novos}) NOVO PEDIDO` : "Painel da loja";
+  document.title = tituloPreso || (novos ? `(${novos}) NOVO PEDIDO` : "Painel da loja");
   const c = $("#contNovos"); c.textContent = novos; c.classList.toggle("oculto", !novos);
-}, 4000);
+});
 
 // ======================================================================
 // Pedidos (tempo real)
@@ -406,9 +434,9 @@ function assinarTempoReal() {
   document.addEventListener("visibilitychange", () => { if (!document.hidden) conferirMudancas(); });
   addEventListener("online", () => { conferirMudancas(); if (conexao !== "SUBSCRIBED") ligarCanal(); });
   // rede de segurança a cada 20 s: só os pedidos que mudaram (economiza a franquia de dados do Supabase)
-  setInterval(conferirMudancas, 20000);
-  setInterval(vigiarConexao, 5000);
-  setTimeout(vigiarSistema, 20000); setInterval(vigiarSistema, 3 * 60000);
+  aCada(20000, conferirMudancas);
+  aCada(5000, vigiarConexao);
+  setTimeout(vigiarSistema, 20000); aCada(3 * 60000, vigiarSistema);
 }
 
 // ----------------------------------------------------------------------
@@ -431,7 +459,7 @@ function medirTravada() {
   // com a janela escondida o navegador já espaça os relógios para 1 min: aí só conta como travada acima disso
   if (parado > 75000 || (parado > 30000 && visivel && visivelAntes)) {
     ultimoContato = Math.max(ultimoContato, agora - 40000);
-    if (visivel && visivelAntes && agora - fimImpLenta > 8000) registrarErro("tela congelada", new Error(`tela parada por ${Math.round(parado / 1000)} s`));
+    if (visivel && visivelAntes && agora - fimImpLenta > 8000) registrarErro("tela congelada", new Error(`tela parada por ${Math.round(parado / 1000)} s; ${fichaDoComputador()}`));
     conferirMudancas();
   }
   ultimaVolta = agora; visivelAntes = visivel;
@@ -462,7 +490,7 @@ async function vigiarComputador() {
   return n;
 }
 async function vigiarSistema() {
-  if (logado) vigiarComputador().catch(() => {});
+  if (logado) { vigiarComputador().catch(() => {}); anotarComputador(); }
   if (!logado || Date.now() - ultimoContato > 60000) return; // sem internet: o outro aviso já cobre
   try {
     const { data: apps, error } = await sb.from("integracoes").select("plataforma,ativo,ultimo_sync,ultimo_erro").eq("ativo", true);
@@ -482,6 +510,15 @@ async function vigiarSistema() {
 }
 const chamarIntegracao = (corpo) => chamarFuncao("integracoes", corpo, 60000);
 
+// Dados do computador que explicam lentidão: memória, processador, impressora e relógio. Nada de cliente.
+let cpu = "?";
+try { new PressureObserver((r) => { cpu = r[r.length - 1].state; }).observe("cpu", { sampleInterval: 10000 }).catch(() => {}); } catch { /* navegador antigo */ }
+const fichaDoComputador = () => `memória ${navigator.deviceMemory || "?"} GB, ${navigator.hardwareConcurrency || "?"} núcleos, processador ${cpu}, atalho ${rodandoComoApp() ? "sim" : "não"}, imprime ${imprimeDireto() ? "direto" : "com janela"} [${temposImp().map(([ms, a]) => ms + (a ? "a" : "")).join(" ")}] ms, relógio ${Math.round((atrasoRelogio() || 0) / 1000)} s`;
+function anotarComputador() { // uma vez por dia, no computador da loja
+  const hoje = new Date().toDateString();
+  if (!logado || !/Windows/.test(navigator.userAgent) || guardado("fichaDia", "") === hoje || temposImp().length < 3) return;
+  gravar("fichaDia", hoje); registrarErro("computador", new Error(fichaDoComputador()));
+}
 // Erros da tela ficam gravados no banco (sem dados de cliente) para achar a causa depois
 const errosVistos = new Map();
 function registrarErro(onde, e) {
@@ -499,11 +536,11 @@ addEventListener("unhandledrejection", (e) => registrarErro("tela", e.reason));
 let ultimoToque = Date.now();
 for (const ev of ["pointerdown", "keydown"]) addEventListener(ev, () => { ultimoToque = Date.now(); }, true);
 quandoTiverVersaoNova(() => {
-  const t = setInterval(() => {
-    const ocupado = $(".fundo-modal") || imprimindo || filaImp.length || pdv.itens.length || pdv.editando || ["cardapio", "loja", "entrega", "whatsapp", "apps", "cupons"].includes(aba)
+  const parar = aCada(5000, () => {
+    const ocupado = $(".fundo-modal") || imprimindo || naFilaImp || (filaImp.length && !impSuspensa()) || pdv.itens.length || pdv.editando || ["cardapio", "loja", "entrega", "whatsapp", "apps", "cupons"].includes(aba)
       || Date.now() - ultimoToque < 45000 || (logado && Date.now() - ultimoContato > 30000);
-    if (!ocupado) { clearInterval(t); location.reload(); }
-  }, 5000);
+    if (!ocupado) { parar(); location.reload(); }
+  });
 });
 
 async function carregarEntregadores() {
@@ -742,6 +779,7 @@ function cardSeguro(p) {
   catch (e) { registrarErro("cartão do pedido", e); return `<div class="card" data-id="${esc(p.id)}"><div class="topo"><b>#${esc(p.numero)}</b></div><div class="linha"><b>${esc(p.cliente_nome)}</b></div><div class="acoes"><button class="btn sec peq" data-acao="imprimir">🖨 Imprimir</button></div></div>`; }
 }
 function desenharPedidos() {
+  jaImp = impressos(); setTimeout(() => { jaImp = null; }, 0);
   const focoBusca = document.activeElement?.id === "pedBusca" ? document.activeElement.selectionStart : null;
   const lista = [...pedidos.values()].filter((p) => casaBusca(p, buscaPed)).sort((a, b) => (a.agendado_para || a.criado_em).localeCompare(b.agendado_para || b.criado_em));
   const de = (...st) => lista.filter((p) => st.includes(p.status));
@@ -864,7 +902,7 @@ async function acao(tipo, id, para) {
   const p = pedidos.get(id);
   if (tipo === "status") {
     const ok = await atualizarPedido(id, { status: para });
-    if (ok && para === "preparo" && impAuto() === "aceitar" && !impressos().has(id)) imprimir(pedidos.get(id) || p, { auto: true });
+    if (ok && para === "preparo" && impAuto() === "aceitar" && !impressos().has(id)) imprimir(pedidos.get(id) || p, { auto: true }).then((r) => { if (r === "presa" && !filaImp.includes(id)) { filaImp.push(id); mostrarEsperaImp(); } });
     return ok;
   }
   if (tipo === "imprimir") return imprimir(p);
@@ -922,7 +960,7 @@ function cupomHtml(p, via = "") {
   const ln = (a, b, cls = "") => `<div class="ln ${cls}"><span>${a}</span><span>${b}</span></div>`;
   return `<section class="cupom">
     ${via ? `<div class="via">${via}</div>` : ""}
-    ${loja.logo_impressao_url ? `<img class="logo" src="${esc(loja.logo_impressao_url)}" alt="">` : ""}
+    ${loja.logo_impressao_url ? `<img class="logo" src="${esc(srcLogo())}" alt="">` : ""}
     <div class="loja">${esc(loja.nome)}</div>
     <div class="num">#${p.numero}</div>
     <div class="data">${dt.toLocaleDateString("pt-BR")} às ${dt.toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}</div>
@@ -965,48 +1003,162 @@ function cupomHtml(p, via = "") {
     <div class="rodape">Obrigado pela preferência! 😊</div>
   </section>`;
 }
-// Impressão sempre por um quadro escondido: não abre aba nem janela.
-// Com o atalho "Painel (impressão direta)" (Chrome/Edge com --kiosk-printing) sai direto na impressora, sem tela nenhuma.
-function quadroImpressao(larguraMm = 80) {
-  // cada impressão tem o seu quadro; os antigos saem depois de 1 minuto (apagar na hora podia cortar a impressão anterior)
-  document.querySelectorAll("iframe.frame-imp").forEach((f) => { if (Date.now() - Number(f.dataset.criado) > 60000) f.remove(); });
-  document.getElementById("frameImp")?.removeAttribute("id");
-  const fr = document.createElement("iframe");
-  fr.id = "frameImp"; fr.className = "frame-imp"; fr.dataset.criado = String(Date.now()); fr.setAttribute("aria-hidden", "true");
-  fr.style.cssText = `position:fixed;left:-10000px;top:0;width:${larguraMm}mm;height:300mm;border:0;visibility:visible`; // a altura do papel é medida pelo conteúdo (ajustarPapel)
-  document.body.appendChild(fr);
-  return fr.contentWindow;
+// ----- Impressão ISOLADA -----
+// O comando de imprimir do navegador congela a página inteira até a impressora responder. Com impressora lenta, desligada ou uma
+// impressora de rede "fantasma" no Windows isso levava de segundos a minutos: o painel travava e a pessoa tinha que reiniciar o PC.
+// Agora cada cupom é montado num quadro isolado (sandbox), que o navegador roda em OUTRO processo: quem espera a impressora é ele,
+// e o painel continua recebendo pedido e tocando a campainha. Com o atalho "Painel Marmitaria" (--kiosk-printing) sai direto.
+const PROGRAMA_CUPOM = `(function () {
+  var houve = false, gerou = false, q = matchMedia("print"), viu = function () { gerou = true; };
+  if (q.addEventListener) q.addEventListener("change", viu); else q.addListener(viu);
+  addEventListener("beforeprint", function () { houve = true; });
+  addEventListener("message", function (e) {
+    var m = e.data || {}; if (e.source !== parent || m.imp !== "imprimir") return;
+    var fotos = [].map.call(document.images, function (i) { return i.complete ? 0 : new Promise(function (ok) { i.onload = i.onerror = ok; }); });
+    Promise.race([Promise.all(fotos), new Promise(function (ok) { setTimeout(ok, 2500); })]).then(function () { setTimeout(function () {
+      if (m.papel) { // tamanho do papel = tamanho exato do cupom (senão o Chrome usa uma folha A4 e corta o pedido comprido)
+        var partes = [].map.call(document.querySelectorAll(".cupom, .et"), function (x) { return x.getBoundingClientRect().height; });
+        var altura = partes.length > 1 ? Math.max.apply(null, partes) : document.body.scrollHeight;
+        var st = document.createElement("style"); // + margens e folga para o corte; sempre mais alto que largo, senão o Chrome deita o papel
+        st.textContent = "@page { size: " + m.papel + "mm " + Math.max(Math.ceil(altura * 25.4 / 96 + 10), m.papel + 1) + "mm; margin: 2mm; }";
+        document.head.appendChild(st);
+      }
+      var t = Date.now(), erro = "", ms, n = 0; houve = gerou = false;
+      try { print(); } catch (x) { erro = String((x && x.message) || x); }
+      ms = Date.now() - t;
+      (function conferir() { // "gerou": o navegador montou o cupom de verdade. Sem isso, a pessoa clicou em Cancelar antes: nada saiu no papel
+        if (gerou || erro || !houve || ++n > 40) parent.postMessage({ imp: "fim", ms: ms, gerou: gerou, erro: erro || (houve ? "" : "bloqueada") }, "*");
+        else setTimeout(conferir, 50);
+      })();
+    }, 120); });
+  });
+  parent.postMessage({ imp: "pronto" }, "*");
+})();`;
+// só o Chrome/Edge de computador roda o quadro isolado em outro processo; nos outros aparelhos vai do jeito comum
+let isolar = /Windows|Linux x86|X11|Macintosh|CrOS/.test(navigator.userAgent) && /Chrome\//.test(navigator.userAgent) && !/Mobile|Android/.test(navigator.userAgent);
+const guardado = (k, padrao) => { try { return JSON.parse(localStorage.getItem(k)) ?? padrao; } catch { return padrao; } };
+const gravar = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, JSON.stringify(v)); } catch { /* sem espaço: segue sem lembrar */ } };
+// Quanto as últimas impressões levaram: mostra se este computador imprime direto (atalho) ou se abre a janela para a pessoa confirmar
+const temposImp = () => guardado("impTempos", []);
+function anotarTempo(ms, auto) { gravar("impTempos", [...temposImp(), [ms, auto ? 1 : 0]].slice(-8)); }
+function imprimeDireto() {
+  if (rodandoComoApp() && /Windows/.test(navigator.userAgent)) return true; // aberto pelo atalho da área de trabalho
+  return temposImp().filter(([ms]) => ms < 1200).length >= 2; // rápido demais para ter sido uma pessoa clicando em Imprimir
 }
-// Tamanho do papel = tamanho exato do cupom (largura da bobina x altura do conteúdo).
-// Sem isso o Chrome usa 297 mm de altura (folha A4) e o pedido comprido sai cortado/dividido no final.
-function ajustarPapel(w) {
-  try {
-    const d = w.document, papel = Number(confImp().papel) || 80, pxMm = 25.4 / 96;
-    const partes = [...d.querySelectorAll(".cupom, .et")];
-    const alturaPx = partes.length > 1 ? Math.max(...partes.map((el) => el.getBoundingClientRect().height)) : d.body.scrollHeight;
-    const alturaMm = Math.ceil(alturaPx * pxMm + 4 + 6); // + margens (2 mm em cima e embaixo) + folga para o corte
-    const st = d.createElement("style");
-    st.textContent = `@page { size: ${papel}mm ${Math.max(alturaMm, 60)}mm; margin: 2mm; }`;
-    d.head.appendChild(st);
-  } catch { /* se não der para medir, fica o tamanho padrão */ }
+// Impressora que não responde: em vez de reabrir a janela de impressão sem parar por cima do painel, dá um tempo e tenta de novo sozinho
+const impEspera = () => guardado("impEspera", null);
+const impSuspensa = () => { const e = impEspera(); return !!e && Date.now() < e.ate && e.ate - Date.now() < 3600000; };
+function suspenderImp() {
+  const n = (impEspera()?.n || 0) + 1;
+  gravar("impEspera", { n, ate: Date.now() + [1, 3, 5, 10][Math.min(n, 4) - 1] * 60000 });
+  mostrarEsperaImp();
 }
-function mandarParaImpressora(w, auto = false) {
-  const imgs = [...w.document.images];
-  return Promise.race([Promise.all(imgs.map((i) => i.complete ? 0 : new Promise((ok) => { i.onload = i.onerror = ok; }))), new Promise((ok) => setTimeout(ok, 2500))])
-    .then(() => dormir(150)).then(() => {
-      ajustarPapel(w); w.focus();
-      const t0 = Date.now();
-      w.print();
-      const seg = (Date.now() - t0) / 1000;
-      if (seg > 12) fimImpLenta = Date.now();
-      if (seg > 12 && !auto) registrarErro("impressão", new Error(`print() manual ficou ${Math.round(seg)} s parado`));
-      // na impressão direta isso leva 1 a 3 s; se ficou parado é porque abriu uma janela esperando alguém clicar
-      if (auto && seg > 12) {
-        alerta("janela", `🖨 <b>Abriu uma janela de impressão neste computador.</b> Feche este painel e abra pelo atalho <b>Painel Marmitaria</b> da área de trabalho para imprimir direto.`, "aviso");
-        registrarErro("impressão", new Error(`print() ficou ${Math.round(seg)} s parado (janela de impressão aberta?)`));
-      } else if (auto) alerta("janela", null);
+function retomarImp() { if (impEspera()) { gravar("impEspera", null); alerta("impfila", null); setTimeout(autoImprimir, 500); } }
+function mostrarEsperaImp() {
+  const e = impEspera();
+  if (!e || !impAuto()) return alerta("impfila", null);
+  const ps = filaImp.map((id) => pedidos.get(id)).filter(Boolean);
+  alerta("impfila", `🖨 <b>A impressora não respondeu.</b> ${ps.length ? `${ps.length} pedido${ps.length > 1 ? "s" : ""} esperando para sair: ${ps.slice(0, 10).map((p) => "#" + esc(p.numero)).join(", ")}${ps.length > 10 ? "…" : ""}. ` : ""}Confira se ela está ligada, com papel e com o cabo firme. O painel tenta de novo sozinho às ${hora(e.ate)}. <a href="#" data-imp-agora>Tentar agora</a>`);
+}
+/** "Folha" onde o cupom é escrito. Quem imprime de verdade é mandarParaImpressora. */
+function quadroImpressao() {
+  const w = { html: "", document: { open() { w.html = ""; }, write(h) { w.html += h; }, close() {} } };
+  return w;
+}
+// A janela de impressão do Chrome aparece por cima por um instante e "come" as letras: a impressão automática espera uma pausa de quem está digitando
+let ultimaTecla = 0;
+addEventListener("keydown", () => { ultimaTecla = Date.now(); }, true);
+async function esperarDigitacao() {
+  const ini = Date.now();
+  while (Date.now() - ultimaTecla < 1500 && Date.now() - ini < 15000) await dormir(200);
+  while (Date.now() - ultimoToque < 500 && Date.now() - ini < 17000) await dormir(100); // clique em andamento
+}
+let vezImp = Promise.resolve(), naFilaImp = 0;
+/** Uma impressão por vez. Resolve quando foi para a impressora; rejeita se não saiu. */
+function mandarParaImpressora(w, auto = false, { papel = Number(confImp().papel) || 80 } = {}) {
+  naFilaImp++;
+  if (!auto) setTimeout(() => { if (naFilaImp) aviso("🖨 Enviando para a impressora…", "info"); }, 1800);
+  const r = vezImp.then(async () => {
+    if (auto) await esperarDigitacao();
+    return mandarAgora(w.html, papel, auto).catch((e) => {
+      if (!isolar || e.message !== "bloqueada") throw e;
+      isolar = false; registrarErro("impressão", new Error("impressão isolada recusada pelo navegador; usando o jeito comum"));
+      return mandarAgora(w.html, papel, auto);
     });
+  }).then(() => { retomarImp(); }).finally(() => { naFilaImp--; });
+  vezImp = r.catch(() => {});
+  return r;
 }
+let tituloPreso = "";
+function avisarImpressoraPresa(seg) {
+  const t = seg >= 12 ? "⚠ IMPRESSORA NÃO RESPONDE - clique em CANCELAR" : "";
+  if (t !== tituloPreso) { tituloPreso = t; document.title = t || "Painel da loja"; } // a janela do Chrome cobre a tela: o título é o que sobra à vista
+  alerta("impressora", !t ? null : `🖨 <b>A impressora está demorando para responder.</b> Se a janela de impressão ficou na frente, clique em <b>Cancelar</b> nela: o pedido fica guardado e sai depois. Confira se a impressora está ligada e com papel.`, "aviso");
+}
+function mandarAgora(html, papel, auto) {
+  return new Promise((ok, falha) => {
+    const fr = document.createElement("iframe"), ini = Date.now(), direto = imprimeDireto();
+    // quanto esperar até soltar a tela: 45 s, ou mais se esta impressora costuma demorar ou já falhou antes (senão nunca sairia)
+    const paciencia = Math.min(240, Math.max(45, 2 * Math.max(0, ...temposImp().map(([ms]) => ms)) / 1000) * (1 + (impEspera()?.n || 0)));
+    fr.className = "frame-imp"; fr.setAttribute("aria-hidden", "true"); fr.tabIndex = -1;
+    if (isolar) fr.setAttribute("sandbox", "allow-scripts allow-modals");
+    fr.style.cssText = `position:fixed;left:-10000px;top:0;width:${papel || 210}mm;height:300mm;border:0;visibility:visible`;
+    let fim = false, maiorPausa = 0, volta = Date.now();
+    const pararPulso = aCada(1000, () => {
+      maiorPausa = Math.max(maiorPausa, Date.now() - volta); volta = Date.now(); // mede se o painel ficou parado
+      if (!direto) return; // a pessoa está escolhendo a impressora na janela: não apressa
+      const seg = (Date.now() - ini) / 1000;
+      avisarImpressoraPresa(seg);
+      // ninguém clicou em Cancelar: só reabrindo o painel a janela presa sai da frente (não mexe se tem pedido sendo digitado)
+      if (seg > paciencia && !pdv.itens.length && !pdv.editando && !$(".fundo-modal") && reabrir(`impressora presa por ${Math.round(seg)} s`)) suspenderImp();
+    });
+    const terminar = (erro, ms) => {
+      if (fim) return; fim = true;
+      pararPulso(); removeEventListener("message", ouvir); clearTimeout(tPronto); clearTimeout(tLimite);
+      avisarImpressoraPresa(0);
+      setTimeout(() => fr.remove(), erro ? 0 : 5000);
+      const seg = Math.round((Date.now() - ini) / 1000), pausa = Math.round(maiorPausa / 1000);
+      if ((direto && seg > 12) || pausa > 5) { fimImpLenta = Date.now(); registrarErro("impressão", new Error(`${erro ? erro.message : "saiu"} em ${seg} s; painel parado ${pausa} s; isolada ${isolar}; ${fichaDoComputador()}`)); }
+      if (!erro && ms != null) anotarTempo(ms, auto);
+      erro ? falha(erro) : ok();
+    };
+    const ouvir = (e) => {
+      if (e.source !== fr.contentWindow || !e.data) return;
+      if (e.data.imp === "pronto") { clearTimeout(tPronto); fr.contentWindow.postMessage({ imp: "imprimir", papel }, "*"); }
+      if (e.data.imp !== "fim") return;
+      const { ms, gerou, erro } = e.data;
+      if (gerou) gravar("impSinal", 1); // neste computador dá para saber se o cupom foi montado
+      if (erro) return terminar(new Error(erro));
+      // Voltou sem montar o cupom: na hora (já havia outra janela de impressão aberta) ou depois de muito tempo (clicaram em Cancelar).
+      // Não conta como impresso. No tempo normal de uma impressão, na dúvida, conta: melhor conferir um pedido do que sair cupom repetido.
+      if (!gerou && guardado("impSinal", 0) && (ms < 150 || (direto && ms > 5000))) return terminar(new Error("cancelada"));
+      if (!gerou && ms >= 150 && guardado("impSinal", 0)) registrarErro("impressão", new Error(`sem confirmação em ${ms} ms; ${fichaDoComputador()}`));
+      terminar(null, ms);
+    };
+    const tPronto = setTimeout(() => terminar(new Error("o cupom não carregou")), 20000);
+    // o Windows chega a levar 3 min para desistir de uma impressora de rede desligada
+    const tLimite = setTimeout(() => terminar(new Error("a impressora não respondeu")), direto ? 5 * 60000 : 15 * 60000);
+    addEventListener("message", ouvir);
+    fr.srcdoc = html.replace(/<\/body>/i, () => `<script>${PROGRAMA_CUPOM}<\/script></body>`);
+    document.body.appendChild(fr);
+  });
+}
+const impNaoSaiu = (e) => ["cancelada", "a impressora não respondeu"].includes(e?.message);
+const avisarImp = (e) => e.message === "cancelada" ? aviso("Impressão cancelada: não saiu no papel.", "info")
+  : aviso(e.message === "a impressora não respondeu" ? "A impressora não respondeu. Confira se está ligada e tente de novo." : "Não foi possível imprimir: " + e.message, "erro");
+// A logo vai dentro do cupom (guardada neste computador): não baixa a cada impressão e sai até sem internet
+let logoImp = guardado("logoImp", null);
+async function prepararLogo() {
+  const url = loja?.logo_impressao_url;
+  if (!url || logoImp?.url === url) return;
+  try {
+    const b = await (await buscarNet(url, {}, 5000)).blob();
+    if (!/^image\//.test(b.type) || b.size > 400000) return;
+    const dados = await new Promise((ok, falha) => { const l = new FileReader(); l.onload = () => ok(l.result); l.onerror = falha; l.readAsDataURL(b); });
+    logoImp = { url, dados }; gravar("logoImp", logoImp);
+  } catch { /* fica o endereço normal */ }
+}
+const srcLogo = () => (logoImp?.url === loja.logo_impressao_url && logoImp?.dados) || loja.logo_impressao_url;
 // Etiquetas: uma por marmita, com o nome de quem vai comer (pedido para empresas)
 function imprimirEtiquetas(p) {
   const { papel } = confImp();
@@ -1032,20 +1184,22 @@ function imprimirEtiquetas(p) {
     <div class="rod">${p.empresa ? esc(p.empresa) + " · " : ""}Pedido #${p.numero} · ${k + 1}/${etiquetas.length}</div></div>`).join("")}
   </body></html>`);
   w.document.close();
-  mandarParaImpressora(w).catch((e) => aviso("Não foi possível imprimir: " + e.message, "erro"));
+  mandarParaImpressora(w).catch(avisarImp);
 }
 
-/** Imprime e só marca como impresso depois que mandou de verdade. Devolve true/false. */
+/** Imprime e só marca como impresso depois que mandou de verdade. Devolve true, false (erro) ou "presa" (a impressora não respondeu). */
 async function imprimir(p, { auto = false } = {}) {
   if (!p) return false;
   try { await montarEImprimir(p, auto); marcarImpresso(p.id); return true; }
   catch (e) {
-    registrarErro("impressão", e);
-    if (!auto) aviso("Não foi possível imprimir: " + e.message, "erro");
+    if (!impNaoSaiu(e)) registrarErro("impressão", e); // os demorados já ficam registrados com os detalhes
+    if (!auto) avisarImp(e);
+    else if (impNaoSaiu(e)) { suspenderImp(); return "presa"; }
     return false;
   }
 }
 async function montarEImprimir(p, auto) {
+  await prepararLogo();
   const { papel, vias } = confImp();
   const larg = areaUtil(); // área útil em mm
   const w = quadroImpressao(papel);
@@ -1180,10 +1334,13 @@ function lembrarImpressao() {
   let nunca = false; try { nunca = localStorage.getItem("impAuto") === null; } catch {}
   alerta("semimp", nunca && rodandoComoApp() && /Windows/.test(navigator.userAgent) ? `🖨 A impressão automática ainda não foi ligada neste computador. <a href="#" data-ligar-imp>Ligar agora</a>` : null, "aviso");
 }
-$("#faixaAlertas").addEventListener("click", (e) => { if (e.target.closest("[data-ligar-imp]")) { e.preventDefault(); configurarImpAuto(); } });
+$("#faixaAlertas").addEventListener("click", (e) => { if (e.target.closest("[data-ligar-imp]")) { e.preventDefault(); configurarImpAuto(); }
+  if (e.target.closest("[data-imp-agora]")) { e.preventDefault(); const x = impEspera(); if (x) gravar("impEspera", { ...x, ate: 0 }); aviso("🖨 Tentando de novo…", "info"); autoImprimir(); }
+});
+let jaImp = null; // lida uma vez por desenho da tela (com muitos pedidos, ler a cada cartão pesava)
 function faltaImprimir(p) {
   const modo = impAuto();
-  return !!modo && deveImprimirSozinho(p, modo) && Date.now() - new Date(p.criado_em) > 90000 && !impressos().has(p.id);
+  return !!modo && deveImprimirSozinho(p, modo) && Date.now() - new Date(p.criado_em) > 90000 && !(jaImp || impressos()).has(p.id);
 }
 // Dois painéis abertos no mesmo computador: só um imprime cada pedido
 async function comTrava(id, f) {
@@ -1192,19 +1349,23 @@ async function comTrava(id, f) {
 }
 // A fila nunca trava: aconteça o que acontecer com um pedido, o próximo sai
 async function proximaImpressao() {
-  if (imprimindo || !filaImp.length) return;
+  if (impEspera()) { // passou a hora e não sobrou nada para imprimir: tira o aviso
+    if (!impSuspensa() && !filaImp.length && !imprimindo) { gravar("impEspera", null); alerta("impfila", null); } else mostrarEsperaImp();
+  }
+  if (imprimindo || !filaImp.length || impSuspensa()) return;
   const id = filaImp.shift(), p = pedidos.get(id);
   if (!p || impressos().has(id) || p.status === "cancelado") return proximaImpressao();
   imprimindo = id;
   try {
-    const ok = await comTrava(id, async () => { if (impressos().has(id)) return true; const r = await imprimir(p, { auto: true }); if (r) await dormir(1500); return r; });
-    if (!ok) {
+    const ok = await comTrava(id, async () => { if (impressos().has(id)) return true; const r = await imprimir(p, { auto: true }); if (r === true) await dormir(600); return r; });
+    if (ok === "presa") { if (!filaImp.includes(id)) filaImp.unshift(id); mostrarEsperaImp(); } // continua na vez dele
+    else if (!ok) {
       const n = (tentImp.get(id) || 0) + 1; tentImp.set(id, n);
       if (n >= 5) { alerta("impressao", `🖨 <b>O pedido #${esc(p.numero)} não saiu na impressora.</b> Confira a impressora e toque em Imprimir no pedido.`); bip(); }
       else setTimeout(autoImprimir, 5000 * n);
     } else { tentImp.delete(id); alerta("impressao", null); }
   } catch (e) { registrarErro("fila de impressão", e); }
-  await dormir(2500);
+  await dormir(300); // as impressões já saem uma por vez (vezImp)
   imprimindo = false;
   proximaImpressao();
 }
@@ -1981,8 +2142,8 @@ async function carregarEspeciais(forcar = false) {
     sb.from("clientes_especiais").select("*").order("nome"),
     sb.from("pedidos").select("id,numero,criado_em,cliente_nome,cliente_telefone,total,itens,assinatura,status").eq("pagamento", "fiado").is("fiado_pago_em", null).neq("status", "cancelado").order("criado_em").limit(2000),
   ]);
-  if (e.error || f.error) return;
-  especiais = new Map((e.data || []).map((c) => [c.telefone, c]));
+  if (e.error) registrarErro("clientes especiais", new Error(e.error.message)); else especiais = new Map((e.data || []).map((c) => [c.telefone, c]));
+  if (f.error) return registrarErro("fiado", new Error(f.error.message));
   fiadoAberto = new Map();
   for (const p of f.data || []) {
     const k = soDigitos(p.cliente_telefone), x = fiadoAberto.get(k) || { tel: k, nome: p.cliente_nome, total: 0, peds: [] };
@@ -2212,7 +2373,7 @@ function imprimirFechamento(D, { trabalharam, contado = null } = {}) {
     <div class="c" style="font-size:.85em;margin-top:1mm">(sem contar o troco que já estava na gaveta)</div>
     <div class="ass" style="margin-top:12mm">Responsável</div>
   </body></html>`);
-  w.document.close(); mandarParaImpressora(w);
+  w.document.close(); mandarParaImpressora(w).catch(avisarImp);
 }
 
 async function telaFechamento() {
@@ -2379,7 +2540,7 @@ async function telaEntregadores() {
       ${g.e.id ? `<div class="ln tot"><span>A RECEBER</span><span>${brl(ganho(g.e, g.ps).valor)}</span></div>` : ""}
       ${r.dinheiro ? `<div class="ln"><span>Dinheiro recebido</span><span>${brl(r.dinheiro)}</span></div>` : ""}${r.cartao ? `<div class="ln"><span>Maquininha</span><span>${brl(r.cartao)}</span></div>` : ""}
       <br><div class="c">Assinatura: ______________________</div></body></html>`);
-    w.document.close(); mandarParaImpressora(w);
+    w.document.close(); mandarParaImpressora(w).catch(avisarImp);
   });
 
   $("#novoEnt").onclick = async () => {
@@ -3016,7 +3177,7 @@ function imprimirContaMesa(c, { forma = null } = {}) {
     ${ln("TOTAL", brl(c.total), "tot")}
     ${forma ? `<div class="pag">✓ PAGO · ${esc(NOMES_PAGAMENTO[forma] || forma)}</div>` : c.aPagar < c.total ? ln("Já pago", brl(c.total - c.aPagar)) + ln("<b>A PAGAR</b>", `<b>${brl(c.aPagar)}</b>`) : ""}
     <br><div class="c">Obrigado pela preferência! 😊</div></body></html>`);
-  w.document.close(); mandarParaImpressora(w);
+  w.document.close(); mandarParaImpressora(w).catch(avisarImp);
 }
 async function abrirContaMesa(mesa, depois = () => {}) {
   let c;
@@ -3091,17 +3252,13 @@ async function telaMesas() {
     await carregarLoja(); aviso("Mesas salvas", "ok");
   };
   $("#mImprimir").onclick = () => {
-    document.getElementById("frameImp")?.remove();
-    const fr = document.createElement("iframe"); fr.id = "frameImp"; fr.style.cssText = "position:fixed;width:0;height:0;border:0";
-    document.body.appendChild(fr);
-    const w = fr.contentWindow;
+    const w = quadroImpressao();
     w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>QR Codes das mesas</title><style>
       body{font-family:system-ui,sans-serif;margin:0}.g{display:grid;grid-template-columns:repeat(3,1fr);gap:6mm;padding:6mm}
       .qr{border:1px dashed #999;border-radius:4mm;padding:4mm;text-align:center;break-inside:avoid}.qr svg{width:100%;height:auto}
       .qr-loja{font-weight:700;font-size:12pt}.qr b{display:block;font-size:20pt;margin-top:1mm}.qr small{font-size:9pt;color:#444}</style></head>
       <body><div class="g">${$("#gradeQr").innerHTML}</div></body></html>`);
-    w.document.close();
-    setTimeout(() => { w.focus(); w.print(); }, 400);
+    w.document.close(); mandarParaImpressora(w, false, { papel: 0 }).catch(avisarImp); // folha A4 comum
   };
 }
 
