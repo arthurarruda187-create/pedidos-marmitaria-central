@@ -2,7 +2,7 @@
 // Os arquivos do app são guardados como um pacote só. Uma versão nova só entra quando TODOS os arquivos dela
 // chegaram inteiros (a publicação grava aqui a "impressão digital" de cada um). Se algo falhar, a versão atual continua valendo.
 // Dados (pedidos, cardápio) nunca ficam guardados aqui: vêm sempre do Supabase.
-const VERSAO = "app-v49";
+const VERSAO = "app-v50";
 const PACOTE = null; // preenchido sozinho ao publicar (.github/workflows/publicar-site.yml): { "painel.js": "sha256…", … }
 const PADRAO = [
   "index.html", "painel.html", "entregador.html", "painel.js", "comum.js", "config.js", "app.js", "supabase.js", "qrcode.js",

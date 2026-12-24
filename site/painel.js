@@ -514,10 +514,14 @@ const chamarIntegracao = (corpo) => chamarFuncao("integracoes", corpo, 60000);
 let cpu = "?";
 try { new PressureObserver((r) => { cpu = r[r.length - 1].state; }).observe("cpu", { sampleInterval: 10000 }).catch(() => {}); } catch { /* navegador antigo */ }
 const fichaDoComputador = () => `memória ${navigator.deviceMemory || "?"} GB, ${navigator.hardwareConcurrency || "?"} núcleos, processador ${cpu}, atalho ${rodandoComoApp() ? "sim" : "não"}, imprime ${imprimeDireto() ? "direto" : "com janela"} [${temposImp().map(([ms, a]) => ms + (a ? "a" : "")).join(" ")}] ms, relógio ${Math.round((atrasoRelogio() || 0) / 1000)} s`;
-function anotarComputador() { // uma vez por dia, no computador da loja
-  const hoje = new Date().toDateString();
-  if (!logado || !/Windows/.test(navigator.userAgent) || guardado("fichaDia", "") === hoje || temposImp().length < 3) return;
-  gravar("fichaDia", hoje); registrarErro("computador", new Error(fichaDoComputador()));
+let versaoApp = "";
+globalThis.caches?.keys().then((k) => { versaoApp = k.filter((x) => x.startsWith("app-")).join("+"); }).catch(() => {});
+function anotarComputador() { // no computador da loja: uma vez ao abrir no dia e outra depois de algumas impressões
+  if (!logado || !/Windows/.test(navigator.userAgent)) return;
+  const dia = new Date().toDateString(), etapa = temposImp().length >= 5 ? 2 : 1, f = guardado("fichaDia", {});
+  if (f.dia === dia && f.etapa >= etapa) return;
+  gravar("fichaDia", { dia, etapa });
+  registrarErro("computador", new Error(`${versaoApp} ${fichaDoComputador()}, tela ${screen.width}x${screen.height}, impressão automática ${impAuto() || "desligada"}`));
 }
 // Erros da tela ficam gravados no banco (sem dados de cliente) para achar a causa depois
 const errosVistos = new Map();
